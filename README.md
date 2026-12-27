@@ -55,7 +55,7 @@ The command line remains available for scripts and advanced use. In an interacti
 Rterm connects to Linux agents through an endpoint. The endpoint may be a stable HTTPS/WSS host or a temporary tunnel. A tunnel is network transport infrastructure, not a runtime type.
 
 1. Install Rterm using the Windows instructions above.
-2. Open the Rterm Linux Runtime notebook in any supported Linux Jupyter environment:
+2. Open the Rterm Linux Runtime notebook in a Linux x86-64 Jupyter environment:
    https://github.com/hashin9973-ux/Rterm/blob/main/notebooks/Rterm-Linux-Runtime.ipynb
 3. Run its supervisor cell. The cell remains active while it owns the Linux agent and temporary HTTPS tunnel. Use the Stop runtime button (or interrupt the cell) to stop both.
 4. Copy the temporary HTTPS endpoint printed by the notebook and register it:
@@ -68,7 +68,7 @@ rterm terminal open main
 
 No preset is required. HTTPS is normalized to WSS /ws; transport, authentication and lifetime are independent. New runtime profiles are temporary by default with a 12-hour renewable lease. A successful connection renews the lease. Expired profiles and their saved terminal/runtime records are pruned automatically when Rterm next starts or lists runtimes. Existing generic and SSH profiles remain persistent. Existing profiles remain persistent. New profiles default to a renewable 12-hour lease; use --persistent for long-lived profiles. Use --persistent only for endpoints that should remain saved indefinitely, or set a different duration with --ttl 2d.
 
-The notebook generates a unique local runtime-profile name from each tunnel session, so restarting it does not collide with the previous profile. Those old profiles expire automatically. It uses Cloudflare's temporary tunnel service to expose the loopback-only agent. The generated hostname is an ephemeral network address, not a runtime identifier. The same notebook works in any compatible Linux Jupyter environment.
+The notebook generates a unique local runtime-profile name from each tunnel session, so restarting it does not collide with the previous profile. Each new temporary profile expires after 12 hours unless an active connection renews it. It uses Cloudflare's temporary tunnel service to expose the loopback-only agent. The generated hostname is an ephemeral network address, not a runtime identifier. The notebook also installs cloudflared into the user-local bin directory when needed and verifies its release SHA-256; root/apt access is not required.
 
 **Security:** no agent login is enabled for this temporary endpoint. Anyone holding the URL has full access to all PTYs and files in that runtime. Do not mount Google Drive, credentials, API keys, private datasets or sensitive files. Stop the supervisor cell when finished.
 

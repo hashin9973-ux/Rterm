@@ -39,15 +39,25 @@ jobs:
           import ast, json
           from pathlib import Path
           path = Path("notebooks/Rterm-Linux-Runtime.ipynb")
-          notebook = json.loads(path.read_text(encoding="utf-8"))
+          notebook_text = path.read_text(encoding="utf-8")
+          assert "Colab" not in notebook_text
+          assert "provider" not in notebook_text
+          notebook = json.loads(notebook_text)
           cells = [cell for cell in notebook["cells"] if cell["cell_type"] == "code"]
           assert len(cells) == 1
           source = "".join(cells[0]["source"])
           compile(source, str(path), "exec", ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
           assert "stop_button.on_click" in source
           assert "await asyncio.sleep(1)" in source
+          assert "import sys" in source
           assert "SHA256SUMS.txt" in source
           assert "MANIFEST_URL" in source
+          assert "api.github.com/repos/cloudflare/cloudflared/releases/latest" in source
+          assert "cloudflared SHA-256 mismatch" in source
+          assert "apt-get" not in source
+          assert "Path.home() / \".local\" / \"bin\" / \"cloudflared\"" in source
+          assert "Colab" not in source
+          assert "provider" not in source
           assert "--anonymous-colab" not in source
           assert "--preset colab" not in source
           assert "/content" not in source
