@@ -347,6 +347,23 @@ impl TerminalManager {
         self.inner.sessions.write().await.remove(&terminal_id);
         Ok(())
     }
+
+    pub async fn shutdown(&self) -> usize {
+        let sessions: Vec<_> = self.inner.sessions.read().await.values().cloned().collect();
+        for session in &sessions {
+            let _ = session.close();
+        }
+        self.inner.sessions.write().await.clear();
+        sessions.len()
+    }
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        if let Ok(child) = self.child.get_mut() {
+            let _ = child.kill();
+        }
+    }
 }
 
 impl TerminalSession {
@@ -754,6 +771,37 @@ mod tests {
                 .await
                 .expect("close budget session");
         }
+    }
+
+    #[tokio::test]
+    async fn manager_shutdown_terminates_every_owned_pty() {
+        let manager = TerminalManager::new(
+            "shutdown-test".into(),
+            std::env::consts::OS.into(),
+            std::env::consts::ARCH.into(),
+            1024 * 1024,
+            4,
+        );
+        let shell = if cfg!(windows) {
+            std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into())
+        } else {
+            "/bin/sh".into()
+        };
+        let first = manager
+            .create_terminal("shutdown-one".into(), Some(shell.clone()), None, 80, 24)
+            .await
+            .expect("create first shutdown PTY");
+        let second = manager
+            .create_terminal("shutdown-two".into(), Some(shell), None, 80, 24)
+            .await
+            .expect("create second shutdown PTY");
+        let first_session = manager.get_terminal(first.terminal_id).await.unwrap();
+        let second_session = manager.get_terminal(second.terminal_id).await.unwrap();
+
+        assert_eq!(manager.shutdown().await, 2);
+        assert!(manager.list_terminals().await.is_empty());
+        assert_eq!(first_session.info().status, TerminalStatus::Closed);
+        assert_eq!(second_session.info().status, TerminalStatus::Closed);
     }
 
     #[tokio::test]

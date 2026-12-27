@@ -1,4 +1,7 @@
-use crate::{client, registry::Registry};
+use crate::{
+    client,
+    registry::{Registry, RuntimeProfileInput, format_runtime_lifetime},
+};
 use anyhow::{Context, Result, bail};
 use crossterm::{
     cursor,
@@ -34,11 +37,6 @@ pub fn prompt_line(label: &str, default: Option<&str>) -> Result<String> {
         return Ok(default.unwrap_or_default().to_owned());
     }
     Ok(value)
-}
-
-pub fn confirm(label: &str) -> Result<bool> {
-    let answer = prompt_line(&format!("{label} [y/N]"), Some("n"))?;
-    Ok(matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,7 +110,7 @@ fn read_choice<T: AsRef<str>>(prompt: &str, options: &[T]) -> Result<Option<usiz
         )?;
         write!(
             stdout,
-            "{prompt}: {}  [{selected}/{max}]  ↑/↓ move · Enter select · 1-9 shortcut · Esc back · ? help",
+            "{prompt}: {}  [{selected}/{max}]  Ã¢â€ â€˜/Ã¢â€ â€œ move Ã‚Â· Enter select Ã‚Â· 1-9 shortcut Ã‚Â· Esc back Ã‚Â· ? help",
             options[selected - 1].as_ref()
         )?;
         stdout.flush()?;
@@ -135,7 +133,7 @@ fn read_choice<T: AsRef<str>>(prompt: &str, options: &[T]) -> Result<Option<usiz
             KeyCode::Char('?') => {
                 writeln!(
                     stdout,
-                    "\r\nKeyboard: ↑/↓ move, Enter select, 1-9 choose directly, Esc/0 go back, q back, Ctrl+C cancel."
+                    "\r\nKeyboard: Ã¢â€ â€˜/Ã¢â€ â€œ move, Enter select, 1-9 choose directly, Esc/0 go back, q back, Ctrl+C cancel."
                 )?;
             }
             KeyCode::Char('q' | 'Q') => return Ok(None),
@@ -155,7 +153,10 @@ fn read_choice<T: AsRef<str>>(prompt: &str, options: &[T]) -> Result<Option<usiz
 fn heading(title: &str) {
     println!();
     println!("RTERM  /  {title}");
-    println!("{}", "─".repeat(title.len().saturating_add(9).min(72)));
+    println!(
+        "{}",
+        "Ã¢â€â‚¬".repeat(title.len().saturating_add(9).min(72))
+    );
 }
 
 pub async fn run_home(registry: &Registry) -> Result<()> {
@@ -182,7 +183,7 @@ pub async fn run_home(registry: &Registry) -> Result<()> {
         println!("  6. Settings");
         println!("  7. Help and commands");
         println!("  0. Quit");
-        println!("  ↑/↓ Navigate   Enter Select   Esc Back   ? Help   Q Quit");
+        println!("  Ã¢â€ â€˜/Ã¢â€ â€œ Navigate   Enter Select   Esc Back   ? Help   Q Quit");
         match read_choice(
             "Select",
             &[
@@ -254,48 +255,31 @@ async fn runtimes_menu(registry: &Registry) -> Result<()> {
 
 fn add_runtime_wizard(registry: &Registry) -> Result<()> {
     heading("Add runtime");
-    println!("Choose how Rterm reaches the agent:");
-    println!("  1. Colab Quick Tunnel (WebSocket)");
-    println!("  2. Secure WebSocket endpoint");
-    println!("  3. SSH host (OpenSSH forwarding)");
-    let transport_choice = loop {
+    println!("Choose the connection transport:");
+    println!("  1. WebSocket (HTTPS/WSS endpoint; works with temporary tunnels)");
+    println!("  2. SSH host (OpenSSH forwarding)");
+    let transport = loop {
         match read_choice(
             "Transport",
             &[
-                "Colab Quick Tunnel (WebSocket preset)",
-                "Secure WebSocket endpoint",
+                "WebSocket (HTTPS/WSS endpoint)",
                 "SSH host (OpenSSH forwarding)",
             ],
         )? {
-            Some(1) => break ("websocket", Some("colab")),
-            Some(2) => break ("websocket", None),
-            Some(3) => break ("ssh", None),
+            Some(1) => break "websocket",
+            Some(2) => break "ssh",
             Some(usize::MAX) => {}
             Some(_) | None => return Ok(()),
         }
     };
 
-    let name = prompt_line(
-        "Profile name",
-        Some(if transport_choice.1 == Some("colab") {
-            "colab"
-        } else {
-            "runtime"
-        }),
-    )?;
-    let endpoint = if transport_choice.0 == "ssh" {
+    let name = prompt_line("Profile name", Some("runtime"))?;
+    let endpoint = if transport == "ssh" {
         prompt_line("SSH target (ssh://user@host[:port]/agent-port)", None)?
     } else {
-        prompt_line(
-            if transport_choice.1 == Some("colab") {
-                "Colab Quick Tunnel HTTPS URL"
-            } else {
-                "WebSocket endpoint (https://origin or wss://host/ws)"
-            },
-            None,
-        )?
+        prompt_line("HTTPS/WSS endpoint (https://origin or wss://host/ws)", None)?
     };
-    let (auth_mode, token) = if transport_choice.0 == "ssh" {
+    let (auth_mode, token) = if transport == "ssh" {
         println!("SSH uses strict host-key checking and public-key authentication.");
         let token = rpassword::prompt_password("Rterm agent Bearer token (input hidden): ")
             .context("could not read agent token")?;
@@ -304,7 +288,7 @@ fn add_runtime_wizard(registry: &Registry) -> Result<()> {
         println!("Agent authentication:");
         println!("  1. Bearer token (recommended)");
         println!(
-            "  2. No authentication (shared room; anyone who can reach the endpoint has shell and file access)"
+            "  2. No authentication (shared room; endpoint holders have shell and file access)"
         );
         match read_choice(
             "Agent authentication",
@@ -319,13 +303,9 @@ fn add_runtime_wizard(registry: &Registry) -> Result<()> {
                 ("bearer", Some(token))
             }
             Some(2) => {
-                println!("WARNING: this endpoint is an unauthenticated shared room.");
-                if !confirm(
-                    "Acknowledge that every endpoint holder can control all PTYs and files",
-                )? {
-                    println!("Runtime not added.");
-                    return Ok(());
-                }
+                println!(
+                    "WARNING: no agent authentication; every endpoint holder shares all PTYs and files."
+                );
                 ("none", None)
             }
             Some(usize::MAX) => return Ok(()),
@@ -333,14 +313,16 @@ fn add_runtime_wizard(registry: &Registry) -> Result<()> {
         }
     };
 
-    let profile = registry.add_runtime_profile(
-        &name,
-        transport_choice.0,
+    println!("Profile lifetime: temporary 12-hour renewable lease by default.");
+    let profile = registry.add_runtime_profile(RuntimeProfileInput {
+        name: &name,
+        transport,
         auth_mode,
-        transport_choice.1,
-        &endpoint,
-        token.as_deref(),
-    )?;
+        preset: None,
+        endpoint: &endpoint,
+        token: token.as_deref(),
+        ttl_ms: Some(12 * 60 * 60 * 1000),
+    })?;
     println!("Runtime registered.");
     print_profile(&profile, registry)?;
     Ok(())
@@ -368,10 +350,10 @@ fn list_runtime_profiles(registry: &Registry) -> Result<()> {
             }
         );
         println!(
-            "     transport={}  agent-auth={}  preset={}  endpoint={}",
+            "     transport={}  agent-auth={}  lifetime={}  endpoint={}",
             profile.transport,
             profile.auth_mode,
-            profile.preset.as_deref().unwrap_or("custom"),
+            format_runtime_lifetime(profile),
             profile.endpoint
         );
     }
@@ -382,8 +364,8 @@ fn print_profile(profile: &crate::registry::RuntimeProfile, registry: &Registry)
     println!("Name: {}", profile.name);
     println!("Transport: {}", profile.transport);
     println!("Agent authentication: {}", profile.auth_mode);
-    println!("Preset: {}", profile.preset.as_deref().unwrap_or("none"));
     println!("Endpoint: {}", profile.endpoint);
+    println!("Lifetime: {}", format_runtime_lifetime(profile));
     if registry
         .default_runtime()?
         .is_some_and(|default| default.profile_id == profile.profile_id)
@@ -425,12 +407,6 @@ fn remove_runtime_flow(registry: &Registry) -> Result<()> {
     let Some(name) = choose_runtime(registry)? else {
         return Ok(());
     };
-    if !confirm(&format!(
-        "Remove runtime profile '{name}' and its saved terminal records"
-    ))? {
-        println!("Removal cancelled.");
-        return Ok(());
-    }
     registry.remove_runtime(&name)?;
     println!("Runtime removed: {name}");
     Ok(())
@@ -629,13 +605,6 @@ async fn close_terminal_flow(registry: &Registry) -> Result<()> {
         return Ok(());
     };
     let record = &records[index - 1];
-    if !confirm(&format!(
-        "Close terminal '{}'? This terminates its PTY.",
-        record.name
-    ))? {
-        println!("Close cancelled.");
-        return Ok(());
-    }
     client::close_terminal(registry, record.terminal_id).await?;
     Ok(())
 }
@@ -653,12 +622,6 @@ async fn files_menu(registry: &Registry) -> Result<()> {
                 };
                 let local = prompt_line("Local file path", None)?;
                 let remote = prompt_line("Remote destination path", None)?;
-                if !confirm(&format!(
-                    "Upload {local} to {remote} on {runtime}? The remote file may be replaced"
-                ))? {
-                    println!("Upload cancelled.");
-                    continue;
-                }
                 match client::upload_file(registry, &runtime, Path::new(&local), &remote, None)
                     .await
                 {
@@ -672,15 +635,6 @@ async fn files_menu(registry: &Registry) -> Result<()> {
                 };
                 let remote = prompt_line("Remote file path", None)?;
                 let local = prompt_line("Local destination path", None)?;
-                if Path::new(&local).exists()
-                    && !confirm(&format!(
-                        "Replace local file {} after download completes?",
-                        local
-                    ))?
-                {
-                    println!("Download cancelled.");
-                    continue;
-                }
                 match client::download_file(
                     registry,
                     &runtime,
@@ -772,12 +726,10 @@ fn help_menu() -> Result<()> {
         println!("  0. Back");
         println!();
         println!("Examples:");
-        println!(
-            "  rterm runtime add --name colab --endpoint https://HOST --preset colab --auth none"
-        );
-        println!("  rterm terminal new --runtime colab --name main");
+        println!("  rterm runtime add --name lab --endpoint https://HOST --auth none");
+        println!("  rterm terminal new --runtime lab --name main");
         println!("  rterm terminal open main");
-        println!("  rterm file upload archive.zip /content/archive.zip --runtime colab");
+        println!("  rterm file upload archive.zip /content/archive.zip --runtime lab");
         println!();
         println!("Use --help after any command for every available option.");
         match read_choice("Select", &["Search commands by task"])? {
@@ -798,7 +750,7 @@ fn command_search() -> Result<()> {
     let commands = [
         (
             "add runtime",
-            "connect runtime colab websocket ssh",
+            "connect runtime websocket ssh tunnel",
             "rterm runtime add --name NAME --endpoint URL --auth bearer|none",
         ),
         (
@@ -819,7 +771,7 @@ fn command_search() -> Result<()> {
         (
             "remove runtime",
             "delete saved profile",
-            "rterm runtime remove NAME --yes",
+            "rterm runtime remove NAME",
         ),
         (
             "create terminal",
@@ -839,12 +791,12 @@ fn command_search() -> Result<()> {
         (
             "close terminal",
             "terminate shell pty",
-            "rterm terminal close --id UUID --yes",
+            "rterm terminal close --id UUID",
         ),
         (
             "upload file",
             "send copy push file to linux runtime",
-            "rterm file upload LOCAL REMOTE --runtime NAME --yes",
+            "rterm file upload LOCAL REMOTE --runtime NAME",
         ),
         (
             "download file",

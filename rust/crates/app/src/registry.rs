@@ -14,9 +14,61 @@ pub struct RuntimeProfile {
     pub name: String,
     pub transport: String,
     pub auth_mode: String,
-    pub preset: Option<String>,
     pub endpoint: String,
     pub credential_ref: String,
+    pub ttl_ms: Option<u64>,
+    pub expires_at_unix_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RuntimeProfileInput<'a> {
+    pub name: &'a str,
+    pub transport: &'a str,
+    pub auth_mode: &'a str,
+    pub preset: Option<&'a str>,
+    pub endpoint: &'a str,
+    pub token: Option<&'a str>,
+    pub ttl_ms: Option<u64>,
+}
+
+pub fn format_runtime_lifetime(profile: &RuntimeProfile) -> String {
+    let Some(ttl) = profile.ttl_ms else {
+        return "persistent".to_owned();
+    };
+    let remaining = profile
+        .expires_at_unix_ms
+        .map(|expiry| expiry.saturating_sub(now_ms()))
+        .unwrap_or(ttl);
+    format!(
+        "temporary {} lease ({} remaining)",
+        format_duration_ms(ttl),
+        format_duration_ms(remaining)
+    )
+}
+
+fn format_duration_ms(milliseconds: u64) -> String {
+    let mut seconds = milliseconds / 1_000;
+    let days = seconds / 86_400;
+    seconds %= 86_400;
+    let hours = seconds / 3_600;
+    seconds %= 3_600;
+    let minutes = seconds / 60;
+    seconds %= 60;
+
+    let mut parts = Vec::new();
+    if days > 0 {
+        parts.push(format!("{days}d"));
+    }
+    if hours > 0 {
+        parts.push(format!("{hours}h"));
+    }
+    if minutes > 0 {
+        parts.push(format!("{minutes}m"));
+    }
+    if seconds > 0 || parts.is_empty() {
+        parts.push(format!("{seconds}s"));
+    }
+    parts.join(" ")
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +98,7 @@ impl Registry {
             path: data_dir.join("registry.sqlite3"),
         };
         registry.initialize()?;
+        registry.prune_expired_runtimes()?;
         Ok(registry)
     }
 
@@ -58,7 +111,7 @@ impl Registry {
     }
 
     fn initialize(&self) -> Result<()> {
-        const SCHEMA_VERSION: i64 = 2;
+        const SCHEMA_VERSION: i64 = 3;
 
         let mut connection = self.connect()?;
         connection.execute_batch("PRAGMA journal_mode=WAL;")?;
@@ -167,6 +220,30 @@ impl Registry {
                      preset=CASE WHEN provider IN ('colab','colab-anonymous') THEN 'colab' ELSE NULL END",
                 [],
             )?;
+            transaction.pragma_update(None, "user_version", 2_i64)?;
+            transaction.commit()?;
+            version = 2;
+        }
+
+        if version == 2 {
+            // Schema v3 adds a renewable lease for temporary runtime profiles.
+            // Legacy profiles intentionally remain persistent (NULL TTL/expiry).
+            let transaction = connection.transaction()?;
+            transaction.execute_batch(
+                "ALTER TABLE runtime_profiles ADD COLUMN ttl_ms INTEGER;
+                 ALTER TABLE runtime_profiles ADD COLUMN expires_at_unix_ms INTEGER;",
+            )?;
+            // Colab preset profiles were inherently tied to disposable notebook
+            // sessions. Give those legacy profiles a fresh one-time lease; other
+            // legacy generic/SSH profiles remain persistent to avoid surprises.
+            let migration_now = now_ms() as i64;
+            let legacy_ttl = 12_i64 * 60 * 60 * 1000;
+            transaction.execute(
+                "UPDATE runtime_profiles
+                 SET ttl_ms=?1, expires_at_unix_ms=?2
+                 WHERE preset='colab' OR provider IN ('colab','colab-anonymous')",
+                params![legacy_ttl, migration_now + legacy_ttl],
+            )?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             transaction.commit()?;
             version = SCHEMA_VERSION;
@@ -175,18 +252,48 @@ impl Registry {
         if version != SCHEMA_VERSION {
             bail!("registry migration did not reach schema version {SCHEMA_VERSION}");
         }
+
+        // One-time compatibility pass for databases already opened by an early
+        // v3 build: legacy Colab profiles are temporary, not permanent providers.
+        let transaction = connection.transaction()?;
+        let migrated: Option<String> = transaction
+            .query_row(
+                "SELECT setting_value FROM app_settings
+                 WHERE setting_key='legacy_colab_profile_ttl_migrated'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if migrated.is_none() {
+            let now = now_ms() as i64;
+            let ttl = 12_i64 * 60 * 60 * 1000;
+            transaction.execute(
+                "UPDATE runtime_profiles
+                 SET ttl_ms=?1,expires_at_unix_ms=?2
+                 WHERE ttl_ms IS NULL
+                   AND (preset='colab' OR provider IN ('colab','colab-anonymous'))",
+                params![ttl, now + ttl],
+            )?;
+            transaction.execute(
+                "INSERT INTO app_settings(setting_key,setting_value)
+                 VALUES('legacy_colab_profile_ttl_migrated',?1)",
+                params![now.to_string()],
+            )?;
+        }
+        transaction.commit()?;
         Ok(())
     }
 
-    pub fn add_runtime_profile(
-        &self,
-        name: &str,
-        transport: &str,
-        auth_mode: &str,
-        preset: Option<&str>,
-        endpoint: &str,
-        token: Option<&str>,
-    ) -> Result<RuntimeProfile> {
+    pub fn add_runtime_profile(&self, input: RuntimeProfileInput<'_>) -> Result<RuntimeProfile> {
+        let RuntimeProfileInput {
+            name,
+            transport,
+            auth_mode,
+            preset,
+            endpoint,
+            token,
+            ttl_ms,
+        } = input;
         validate_name(name, 80, "runtime")?;
         if !matches!(transport, "websocket" | "ssh") {
             bail!("transport must be websocket or ssh");
@@ -208,6 +315,11 @@ impl Registry {
             validate_token(value)?;
         }
 
+        if ttl_ms.is_some_and(|ttl| ttl == 0 || ttl > 30 * 24 * 60 * 60 * 1000) {
+            bail!("runtime TTL must be between 1ms and 30 days");
+        }
+        let created_at = now_ms();
+        let expires_at = ttl_ms.map(|ttl| created_at.saturating_add(ttl));
         let profile_id = Uuid::now_v7();
         let profile_key = profile_id.to_string();
         let credential_ref = if auth_mode == "bearer" {
@@ -237,18 +349,20 @@ impl Registry {
         let result = self.connect()?.execute(
             "INSERT INTO runtime_profiles(
                  profile_id,name,provider,endpoint,credential_ref,created_at_unix_ms,
-                 transport,auth_mode,preset
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                 transport,auth_mode,preset,ttl_ms,expires_at_unix_ms
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             params![
                 profile_key,
                 name.trim(),
                 legacy_provider,
                 endpoint,
                 credential_ref,
-                now_ms() as i64,
+                created_at as i64,
                 transport,
                 auth_mode,
                 preset,
+                ttl_ms.map(|value| value as i64),
+                expires_at.map(|value| value as i64),
             ],
         );
 
@@ -267,16 +381,67 @@ impl Registry {
             name: name.trim().to_owned(),
             transport: transport.to_owned(),
             auth_mode: auth_mode.to_owned(),
-            preset: preset.map(str::to_owned),
             endpoint,
             credential_ref,
+            ttl_ms,
+            expires_at_unix_ms: expires_at,
         })
     }
 
+    pub fn prune_expired_runtimes(&self) -> Result<usize> {
+        let now = now_ms() as i64;
+        let mut connection = self.connect()?;
+        let transaction = connection.transaction()?;
+        let expired = {
+            let mut statement = transaction.prepare(
+                "SELECT profile_id,auth_mode,credential_ref
+                 FROM runtime_profiles
+                 WHERE expires_at_unix_ms IS NOT NULL AND expires_at_unix_ms<=?1",
+            )?;
+            let rows = statement.query_map(params![now], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if expired.is_empty() {
+            transaction.commit()?;
+            return Ok(0);
+        }
+        transaction.execute(
+            "DELETE FROM app_settings
+             WHERE setting_key='default_runtime_profile_id'
+               AND setting_value IN (
+                   SELECT profile_id FROM runtime_profiles
+                   WHERE expires_at_unix_ms IS NOT NULL AND expires_at_unix_ms<=?1
+               )",
+            params![now],
+        )?;
+        transaction.execute(
+            "DELETE FROM runtime_profiles
+             WHERE expires_at_unix_ms IS NOT NULL AND expires_at_unix_ms<=?1",
+            params![now],
+        )?;
+        transaction.commit()?;
+        for (_, auth_mode, credential_ref) in &expired {
+            if auth_mode == "bearer"
+                && let Ok(entry) = Entry::new(KEYRING_SERVICE, credential_ref)
+            {
+                let _ = entry.delete_credential();
+            }
+        }
+        Ok(expired.len())
+    }
+
     pub fn list_runtimes(&self) -> Result<Vec<RuntimeProfile>> {
+        self.prune_expired_runtimes()?;
         let connection = self.connect()?;
         let mut statement = connection.prepare(
-            "SELECT profile_id,name,transport,auth_mode,preset,endpoint,credential_ref
+            "SELECT profile_id,name,transport,auth_mode,endpoint,credential_ref,
+                    ttl_ms,expires_at_unix_ms
              FROM runtime_profiles ORDER BY name COLLATE NOCASE",
         )?;
         let rows = statement.query_map([], |row| {
@@ -285,23 +450,25 @@ impl Registry {
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
-                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(4)?,
                 row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
+                row.get::<_, Option<i64>>(6)?,
+                row.get::<_, Option<i64>>(7)?,
             ))
         })?;
         let mut result = Vec::new();
         for row in rows {
-            let (id, name, transport, auth_mode, preset, endpoint, credential_ref) = row?;
+            let (id, name, transport, auth_mode, endpoint, credential_ref, ttl, expiry) = row?;
             result.push(RuntimeProfile {
                 profile_id: Uuid::parse_str(&id)
                     .context("invalid runtime profile ID in database")?,
                 name,
                 transport,
                 auth_mode,
-                preset,
                 endpoint,
                 credential_ref,
+                ttl_ms: ttl.map(|value| value.max(0) as u64),
+                expires_at_unix_ms: expiry.map(|value| value.max(0) as u64),
             });
         }
         Ok(result)
@@ -454,7 +621,23 @@ impl Registry {
                 now,
             ],
         )?;
+        transaction.execute(
+            "UPDATE runtime_profiles
+             SET expires_at_unix_ms=CASE WHEN ttl_ms IS NULL THEN NULL ELSE ?1+ttl_ms END
+             WHERE profile_id=?2",
+            params![now, profile_id],
+        )?;
         transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn renew_runtime_lease(&self, profile_id: Uuid) -> Result<()> {
+        self.connect()?.execute(
+            "UPDATE runtime_profiles
+             SET expires_at_unix_ms=CASE WHEN ttl_ms IS NULL THEN NULL ELSE ?1+ttl_ms END
+             WHERE profile_id=?2",
+            params![now_ms() as i64, profile_id.to_string()],
+        )?;
         Ok(())
     }
 
@@ -825,9 +1008,10 @@ mod tests {
             name: name.to_owned(),
             transport: "websocket".to_owned(),
             auth_mode: "bearer".to_owned(),
-            preset: None,
             endpoint: "ws://127.0.0.1:17447/ws".to_owned(),
             credential_ref: profile_id.to_string(),
+            ttl_ms: None,
+            expires_at_unix_ms: None,
         };
         registry
             .connect()
@@ -901,18 +1085,20 @@ mod tests {
     fn anonymous_colab_profile_normalizes_quick_tunnel_without_keyring_credentials() {
         let (registry, path) = temporary_registry();
         let profile = registry
-            .add_runtime_profile(
-                "public-colab",
-                "websocket",
-                "none",
-                Some("colab"),
-                "https://example.trycloudflare.com/",
-                None,
-            )
+            .add_runtime_profile(RuntimeProfileInput {
+                name: "public-colab",
+                transport: "websocket",
+                auth_mode: "none",
+                preset: Some("colab"),
+                endpoint: "https://example.trycloudflare.com/",
+                token: None,
+                ttl_ms: Some(12 * 60 * 60 * 1000),
+            })
             .expect("register anonymous Colab endpoint");
         assert_eq!(profile.transport, "websocket");
         assert_eq!(profile.auth_mode, "none");
-        assert_eq!(profile.preset.as_deref(), Some("colab"));
+        assert_eq!(profile.ttl_ms, Some(12 * 60 * 60 * 1000));
+        assert!(profile.expires_at_unix_ms.is_some());
         assert_eq!(profile.endpoint, "wss://example.trycloudflare.com/ws");
         assert!(registry.runtime_token(&profile).is_err());
 
@@ -931,6 +1117,109 @@ mod tests {
             .remove_runtime("public-colab")
             .expect("remove anonymous profile");
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn expired_profiles_are_pruned_with_cascades_and_persistent_profiles_survive() {
+        let (registry, path) = temporary_registry();
+        let ephemeral = registry
+            .add_runtime_profile(RuntimeProfileInput {
+                name: "ephemeral",
+                transport: "websocket",
+                auth_mode: "none",
+                preset: None,
+                endpoint: "https://temporary.example",
+                token: None,
+                ttl_ms: Some(60_000),
+            })
+            .unwrap();
+        let persistent = registry
+            .add_runtime_profile(RuntimeProfileInput {
+                name: "persistent",
+                transport: "websocket",
+                auth_mode: "none",
+                preset: None,
+                endpoint: "https://stable.example",
+                token: None,
+                ttl_ms: None,
+            })
+            .unwrap();
+        registry.set_default_runtime("ephemeral").unwrap();
+
+        let instance = runtime_info(Uuid::now_v7(), "ephemeral-host");
+        registry
+            .save_runtime_instance(&ephemeral, &instance)
+            .unwrap();
+        let terminal = terminal_info(
+            Uuid::now_v7(),
+            instance.runtime_instance_id,
+            "temporary-shell",
+        );
+        registry.save_terminal(&ephemeral, &terminal).unwrap();
+
+        registry
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE runtime_profiles SET expires_at_unix_ms=0 WHERE profile_id=?1",
+                params![ephemeral.profile_id.to_string()],
+            )
+            .unwrap();
+
+        // A successful handshake renews the lease before pruning.
+        registry
+            .save_runtime_instance(&ephemeral, &instance)
+            .unwrap();
+        let renewed: i64 = registry
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT expires_at_unix_ms FROM runtime_profiles WHERE profile_id=?1",
+                params![ephemeral.profile_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(renewed > now_ms() as i64);
+
+        registry
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE runtime_profiles SET expires_at_unix_ms=0 WHERE profile_id=?1",
+                params![ephemeral.profile_id.to_string()],
+            )
+            .unwrap();
+        registry.renew_runtime_lease(ephemeral.profile_id).unwrap();
+        let heartbeat_expiry: i64 = registry
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT expires_at_unix_ms FROM runtime_profiles WHERE profile_id=?1",
+                params![ephemeral.profile_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(heartbeat_expiry > now_ms() as i64);
+
+        registry
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE runtime_profiles SET expires_at_unix_ms=0 WHERE profile_id=?1",
+                params![ephemeral.profile_id.to_string()],
+            )
+            .unwrap();
+        assert_eq!(registry.prune_expired_runtimes().unwrap(), 1);
+        assert!(registry.runtime_by_name("ephemeral").is_err());
+        assert_eq!(
+            registry.runtime_by_name("persistent").unwrap().profile_id,
+            persistent.profile_id
+        );
+        assert!(registry.list_terminal_records(None).unwrap().is_empty());
+        assert!(registry.default_runtime().unwrap().is_none());
+
+        drop(registry);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -957,6 +1246,13 @@ mod tests {
                 "accepted {endpoint}"
             );
         }
+    }
+
+    #[test]
+    fn runtime_lifetime_format_is_human_readable() {
+        assert_eq!(format_duration_ms(43_200_000), "12h");
+        assert_eq!(format_duration_ms(90_000), "1m 30s");
+        assert_eq!(format_duration_ms(172_800_000), "2d");
     }
 
     #[test]
@@ -1027,7 +1323,7 @@ mod tests {
                 row.get(0)
             })
             .expect("count migrated runtime instances");
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         assert_eq!(instances, 1);
         let migrated: (String, String, Option<String>, String) = connection
             .query_row(
@@ -1050,6 +1346,173 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite3-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite3-shm"));
+    }
+
+    #[test]
+    fn schema_v2_profiles_migrate_as_persistent_without_rewriting_metadata() {
+        let path = std::env::temp_dir().join(format!("rterm-schema-v2-{}.sqlite3", Uuid::now_v7()));
+        {
+            let connection = Connection::open(&path).expect("create schema v2 fixture");
+            connection
+                .execute_batch(
+                    "CREATE TABLE runtime_profiles (
+                     profile_id TEXT PRIMARY KEY NOT NULL,
+                     name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                     provider TEXT NOT NULL,
+                     endpoint TEXT NOT NULL,
+                     credential_ref TEXT NOT NULL,
+                     created_at_unix_ms INTEGER NOT NULL,
+                     transport TEXT NOT NULL,
+                     auth_mode TEXT NOT NULL,
+                     preset TEXT
+                 );
+                 CREATE TABLE app_settings (
+                     setting_key TEXT PRIMARY KEY NOT NULL,
+                     setting_value TEXT NOT NULL
+                 );
+                 PRAGMA user_version=2;",
+                )
+                .expect("create schema v2 tables");
+            connection
+                .execute(
+                    "INSERT INTO runtime_profiles(
+                    profile_id,name,provider,endpoint,credential_ref,created_at_unix_ms,
+                    transport,auth_mode,preset
+                 ) VALUES(?1,'legacy','generic','wss://legacy.example/ws','credential-ref',1,
+                          'websocket','bearer',NULL)",
+                    params![Uuid::now_v7().to_string()],
+                )
+                .expect("insert schema v2 generic profile");
+            connection.execute(
+                "INSERT INTO runtime_profiles(
+                    profile_id,name,provider,endpoint,credential_ref,created_at_unix_ms,
+                    transport,auth_mode,preset
+                 ) VALUES(?1,'legacy-temp','colab-anonymous','wss://temp.example/ws','anonymous-ref',1,
+                          'websocket','none','colab')",
+                params![Uuid::now_v7().to_string()],
+            ).expect("insert schema v2 temporary profile");
+        }
+        let registry = Registry { path: path.clone() };
+        registry.initialize().expect("migrate schema v2 to v3");
+        let connection = registry.connect().expect("open migrated v3 registry");
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        let (ttl, expiry, name, endpoint, credential): (
+            Option<i64>,
+            Option<i64>,
+            String,
+            String,
+            String,
+        ) = connection
+            .query_row(
+                "SELECT ttl_ms,expires_at_unix_ms,name,endpoint,credential_ref
+             FROM runtime_profiles WHERE name='legacy'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        let (temp_ttl, temp_expiry): (Option<i64>, Option<i64>) = connection
+            .query_row(
+                "SELECT ttl_ms,expires_at_unix_ms FROM runtime_profiles WHERE name='legacy-temp'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(version, 3);
+        assert_eq!((ttl, expiry), (None, None));
+        assert_eq!(name, "legacy");
+        assert_eq!(endpoint, "wss://legacy.example/ws");
+        assert_eq!(credential, "credential-ref");
+        assert_eq!(temp_ttl, Some(12 * 60 * 60 * 1000));
+        assert!(temp_expiry.is_some());
+        drop(connection);
+        drop(registry);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn existing_v3_colab_profiles_receive_one_temporary_lease_only_once() {
+        let path = std::env::temp_dir().join(format!("rterm-schema-v3-{}.sqlite3", Uuid::now_v7()));
+        let profile_id = Uuid::now_v7().to_string();
+        {
+            let connection = Connection::open(&path).expect("create schema v3 fixture");
+            connection
+                .execute_batch(
+                    "CREATE TABLE runtime_profiles (
+                     profile_id TEXT PRIMARY KEY NOT NULL,
+                     name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                     provider TEXT NOT NULL,
+                     endpoint TEXT NOT NULL,
+                     credential_ref TEXT NOT NULL,
+                     created_at_unix_ms INTEGER NOT NULL,
+                     transport TEXT NOT NULL,
+                     auth_mode TEXT NOT NULL,
+                     preset TEXT,
+                     ttl_ms INTEGER,
+                     expires_at_unix_ms INTEGER
+                 );
+                 CREATE TABLE app_settings (
+                     setting_key TEXT PRIMARY KEY NOT NULL,
+                     setting_value TEXT NOT NULL
+                 );
+                 PRAGMA user_version=3;",
+                )
+                .expect("create schema v3 tables");
+            connection
+                .execute(
+                    "INSERT INTO runtime_profiles(
+                    profile_id,name,provider,endpoint,credential_ref,created_at_unix_ms,
+                    transport,auth_mode,preset,ttl_ms,expires_at_unix_ms
+                 ) VALUES(?1,'legacy-colab','colab-anonymous','wss://legacy.example/ws',
+                          'anonymous-ref',1,'websocket','none','colab',NULL,NULL)",
+                    params![profile_id],
+                )
+                .expect("insert legacy Colab profile");
+        }
+        let registry = Registry { path: path.clone() };
+        registry
+            .initialize()
+            .expect("apply one-time compatibility pass");
+        let expiry: i64 = registry
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT expires_at_unix_ms FROM runtime_profiles WHERE name='legacy-colab'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(expiry > now_ms() as i64);
+        registry
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE runtime_profiles SET expires_at_unix_ms=1 WHERE name='legacy-colab'",
+                [],
+            )
+            .unwrap();
+        registry.initialize().expect("repeat initialization");
+        let unchanged: i64 = registry
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT expires_at_unix_ms FROM runtime_profiles WHERE name='legacy-colab'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(unchanged, 1);
+        drop(registry);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -1163,7 +1626,7 @@ mod tests {
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
 
         let expected = [
             (
@@ -1254,14 +1717,15 @@ mod tests {
     fn default_runtime_setting_persists_and_is_removed_with_profile() {
         let (registry, path) = temporary_registry();
         let profile = registry
-            .add_runtime_profile(
-                "default-test",
-                "websocket",
-                "none",
-                None,
-                "https://example.trycloudflare.com",
-                None,
-            )
+            .add_runtime_profile(RuntimeProfileInput {
+                name: "default-test",
+                transport: "websocket",
+                auth_mode: "none",
+                preset: None,
+                endpoint: "https://example.trycloudflare.com",
+                token: None,
+                ttl_ms: Some(12 * 60 * 60 * 1000),
+            })
             .unwrap();
         assert!(registry.default_runtime().unwrap().is_none());
         registry.set_default_runtime("default-test").unwrap();

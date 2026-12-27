@@ -6,7 +6,7 @@ mod ui;
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
-use registry::Registry;
+use registry::{Registry, RuntimeProfileInput, format_runtime_lifetime};
 use std::{
     io::{self, BufRead, Read, Write},
     path::PathBuf,
@@ -53,7 +53,7 @@ enum RuntimeCommands {
         transport: Option<Transport>,
         #[arg(long, value_enum)]
         auth: Option<AgentAuth>,
-        #[arg(long)]
+        #[arg(long, hide = true)]
         preset: Option<String>,
         #[arg(long)]
         endpoint: Option<String>,
@@ -63,6 +63,12 @@ enum RuntimeCommands {
         /// Read one Bearer token line from stdin instead of prompting or using argv.
         #[arg(long)]
         token_stdin: bool,
+        /// Expire this temporary profile after a duration (default: 12h; max: 30d).
+        #[arg(long, conflicts_with = "persistent")]
+        ttl: Option<String>,
+        /// Keep this profile until explicitly removed.
+        #[arg(long)]
+        persistent: bool,
     },
     List {
         /// Emit stable JSON for automation instead of human-readable text.
@@ -84,7 +90,8 @@ enum RuntimeCommands {
         /// Deprecated v0.1 spelling retained for compatibility.
         #[arg(long = "name", hide = true, conflicts_with = "name")]
         legacy_name: Option<String>,
-        #[arg(long)]
+        /// Legacy compatibility flag; runtime removal never prompts.
+        #[arg(long, hide = true)]
         yes: bool,
     },
 }
@@ -140,8 +147,8 @@ enum FileCommands {
         /// Optional remote POSIX mode in octal, e.g. 644 or 755.
         #[arg(long)]
         mode: Option<String>,
-        /// Confirm a possible replacement, including in non-interactive scripts.
-        #[arg(long)]
+        /// Legacy compatibility flag; uploads never prompt and replacements are atomic.
+        #[arg(long, hide = true)]
         yes: bool,
     },
     /// Download a remote file in bounded binary chunks and atomically merge it locally.
@@ -154,8 +161,8 @@ enum FileCommands {
         runtime: Option<String>,
         #[arg(long, default_value_t = 1024 * 1024)]
         chunk_bytes: usize,
-        /// Confirm replacing an existing local destination.
-        #[arg(long)]
+        /// Legacy compatibility flag; downloads never prompt and replacements are atomic.
+        #[arg(long, hide = true)]
         yes: bool,
     },
 }
@@ -209,8 +216,8 @@ enum TerminalCommands {
     Close {
         #[arg(long)]
         id: Uuid,
-        /// Skip the interactive confirmation; required for non-interactive use.
-        #[arg(long)]
+        /// Legacy compatibility flag; closing a terminal never prompts.
+        #[arg(long, hide = true)]
         yes: bool,
     },
 }
@@ -221,6 +228,11 @@ async fn main() -> Result<()> {
         .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "warn,rterm=info".into()))
         .with_writer(std::io::stderr)
         .init();
+
+    // tokio-tungstenite uses rustls with default crypto features disabled. Install
+    // one explicit provider before any TLS connection can be constructed.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
 
     let cli = Cli::parse();
     let registry = Registry::open_default()?;
@@ -255,7 +267,10 @@ async fn main() -> Result<()> {
                 endpoint,
                 provider,
                 token_stdin,
+                ttl,
+                persistent,
             } => {
+                let ttl_ms = resolve_runtime_ttl_ms(ttl.as_deref(), persistent)?;
                 add_runtime_command(
                     &registry,
                     RuntimeAddOptions {
@@ -266,6 +281,7 @@ async fn main() -> Result<()> {
                         endpoint,
                         legacy_provider: provider,
                         token_stdin,
+                        ttl_ms,
                     },
                 )?;
             }
@@ -285,8 +301,9 @@ async fn main() -> Result<()> {
                                     "name": runtime.name,
                                     "transport": runtime.transport,
                                     "agent_auth": runtime.auth_mode,
-                                    "preset": runtime.preset,
                                     "endpoint": runtime.endpoint,
+                                    "ttl_ms": runtime.ttl_ms,
+                                    "expires_at_unix_ms": runtime.expires_at_unix_ms,
                                     "is_default": Some(runtime.profile_id) == default_id,
                                 }))
                                 .collect::<Vec<_>>()
@@ -302,12 +319,12 @@ async fn main() -> Result<()> {
                         .map(|profile| profile.profile_id);
                     for runtime in profiles {
                         println!(
-                            "{}  [{}]  transport={}  auth={}  preset={}  {}{}",
+                            "{}  [{}]  transport={}  auth={}  lifetime={}  {}{}",
                             runtime.name,
                             runtime.profile_id,
                             runtime.transport,
                             runtime.auth_mode,
-                            runtime.preset.as_deref().unwrap_or("custom"),
+                            format_runtime_lifetime(&runtime),
                             runtime.endpoint,
                             if Some(runtime.profile_id) == default_id {
                                 "  [default]"
@@ -324,8 +341,8 @@ async fn main() -> Result<()> {
                 println!("Profile ID: {}", profile.profile_id);
                 println!("Transport: {}", profile.transport);
                 println!("Agent authentication: {}", profile.auth_mode);
-                println!("Preset: {}", profile.preset.as_deref().unwrap_or("none"));
                 println!("Endpoint: {}", profile.endpoint);
+                println!("Lifetime: {}", format_runtime_lifetime(&profile));
                 if registry
                     .default_runtime()?
                     .is_some_and(|item| item.profile_id == profile.profile_id)
@@ -354,24 +371,13 @@ async fn main() -> Result<()> {
             RuntimeCommands::Remove {
                 name,
                 legacy_name,
-                yes,
+                yes: _,
             } => {
                 let name = name
                     .or(legacy_name)
                     .context("missing runtime name; use 'rterm runtime remove NAME'")?;
-                if !yes
-                    && ui::is_interactive()
-                    && !ui::confirm(&format!(
-                        "Remove runtime profile '{name}' and its saved terminal records"
-                    ))?
-                {
-                    println!("Removal cancelled.");
-                } else if !yes && !ui::is_interactive() {
-                    bail!("removing a runtime non-interactively requires --yes");
-                } else {
-                    registry.remove_runtime(&name)?;
-                    println!("Runtime profile removed: {name}");
-                }
+                registry.remove_runtime(&name)?;
+                println!("Runtime profile removed: {name}");
             }
         },
         Some(Commands::Terminal { action: None }) => {
@@ -481,17 +487,7 @@ async fn main() -> Result<()> {
                 let accepted = client::write_terminal(&registry, id, &input).await?;
                 println!("accepted_bytes={accepted}");
             }
-            TerminalCommands::Close { id, yes } => {
-                if !yes {
-                    if ui::is_interactive() {
-                        if !ui::confirm(&format!("Close terminal {id}? This terminates its PTY"))? {
-                            println!("Close cancelled.");
-                            return Ok(());
-                        }
-                    } else {
-                        bail!("closing a terminal non-interactively requires --yes");
-                    }
-                }
+            TerminalCommands::Close { id, yes: _ } => {
                 client::close_terminal(&registry, id).await?;
                 println!("Terminal closed: {id}");
             }
@@ -539,20 +535,7 @@ async fn main() -> Result<()> {
                     }
                     None => bail!("missing REMOTE_PATH; use 'rterm file upload --help'"),
                 };
-                if !yes {
-                    if ui::is_interactive() {
-                        if !ui::confirm(&format!(
-                            "Upload {local:?} to {remote} on {runtime}? The remote file may be replaced"
-                        ))? {
-                            println!("Upload cancelled.");
-                            return Ok(());
-                        }
-                    } else {
-                        bail!(
-                            "file upload may replace a remote file; pass --yes in non-interactive mode"
-                        );
-                    }
-                }
+                let _ = yes; // retained as a compatibility no-op; replacement is atomic.
                 let mode = mode.as_deref().map(parse_file_mode).transpose()?;
                 let (bytes, sha256) =
                     client::upload_file(&registry, &runtime, &local, &remote, mode).await?;
@@ -590,19 +573,7 @@ async fn main() -> Result<()> {
                     }
                     None => bail!("missing LOCAL_PATH; use 'rterm file download --help'"),
                 };
-                if local.exists() && !yes {
-                    if ui::is_interactive() {
-                        if !ui::confirm(&format!(
-                            "Replace local file {} after download completes?",
-                            local.display()
-                        ))? {
-                            println!("Download cancelled.");
-                            return Ok(());
-                        }
-                    } else {
-                        bail!("local destination already exists; pass --yes to replace it");
-                    }
-                }
+                let _ = yes; // retained as a compatibility no-op; replacement is atomic.
                 let (bytes, sha256) =
                     client::download_file(&registry, &runtime, &remote, &local, chunk_bytes)
                         .await?;
@@ -676,6 +647,7 @@ struct RuntimeAddOptions {
     endpoint: Option<String>,
     legacy_provider: Option<LegacyProvider>,
     token_stdin: bool,
+    ttl_ms: Option<u64>,
 }
 
 fn add_runtime_command(registry: &Registry, options: RuntimeAddOptions) -> Result<()> {
@@ -687,10 +659,10 @@ fn add_runtime_command(registry: &Registry, options: RuntimeAddOptions) -> Resul
         endpoint,
         legacy_provider,
         token_stdin,
+        ttl_ms,
     } = options;
     let mut transport = transport;
     let mut auth = auth;
-    let mut preset = preset;
     if let Some(provider) = legacy_provider {
         eprintln!(
             "Warning: --provider is deprecated; use endpoint schemes, --transport and --auth."
@@ -707,7 +679,7 @@ fn add_runtime_command(registry: &Registry, options: RuntimeAddOptions) -> Resul
             LegacyProvider::Colab => {
                 transport = Some(transport.unwrap_or(Transport::Websocket));
                 auth = Some(auth.unwrap_or(AgentAuth::NoAuth));
-                preset.get_or_insert_with(|| "colab".to_owned());
+                // Compatibility spelling only; it does not create a Colab provider.
             }
         }
     }
@@ -759,12 +731,6 @@ fn add_runtime_command(registry: &Registry, options: RuntimeAddOptions) -> Resul
         eprintln!(
             "WARNING: no agent authentication. Anyone who can reach this endpoint shares all PTYs and file-transfer access."
         );
-        if ui::is_interactive()
-            && !ui::confirm("Acknowledge this is a shared, unauthenticated runtime")?
-        {
-            println!("Runtime not added.");
-            return Ok(());
-        }
     }
 
     let token = if auth == AgentAuth::Bearer {
@@ -787,22 +753,55 @@ fn add_runtime_command(registry: &Registry, options: RuntimeAddOptions) -> Resul
         None
     };
 
-    let profile = registry.add_runtime_profile(
-        &name,
-        transport.as_str(),
-        auth.as_str(),
-        preset.as_deref(),
-        &endpoint,
-        token.as_deref(),
-    )?;
+    let profile = registry.add_runtime_profile(RuntimeProfileInput {
+        name: &name,
+        transport: transport.as_str(),
+        auth_mode: auth.as_str(),
+        preset: preset.as_deref(),
+        endpoint: &endpoint,
+        token: token.as_deref(),
+        ttl_ms,
+    })?;
     println!("Runtime registered.");
     println!("Name: {}", profile.name);
     println!("Profile ID: {}", profile.profile_id);
     println!("Transport: {}", profile.transport);
     println!("Agent authentication: {}", profile.auth_mode);
-    println!("Preset: {}", profile.preset.as_deref().unwrap_or("none"));
     println!("Endpoint: {}", profile.endpoint);
+    println!("Lifetime: {}", format_runtime_lifetime(&profile));
     Ok(())
+}
+
+fn resolve_runtime_ttl_ms(ttl: Option<&str>, persistent: bool) -> Result<Option<u64>> {
+    if persistent {
+        Ok(None)
+    } else {
+        Ok(Some(parse_runtime_ttl_ms(ttl.unwrap_or("12h"))?))
+    }
+}
+
+fn parse_runtime_ttl_ms(value: &str) -> Result<u64> {
+    let value = value.trim();
+    let split = value
+        .find(|ch: char| !ch.is_ascii_digit())
+        .ok_or_else(|| anyhow::anyhow!("runtime TTL needs a unit: use s, m, h or d"))?;
+    let amount: u64 = value[..split]
+        .parse()
+        .context("runtime TTL amount must be an integer")?;
+    let multiplier = match &value[split..].to_ascii_lowercase()[..] {
+        "s" => 1_000_u64,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => anyhow::bail!("runtime TTL unit must be s, m, h or d"),
+    };
+    let millis = amount
+        .checked_mul(multiplier)
+        .ok_or_else(|| anyhow::anyhow!("runtime TTL is too large"))?;
+    if millis == 0 || millis > 30 * 24 * 60 * 60 * 1_000 {
+        anyhow::bail!("runtime TTL must be between 1 second and 30 days");
+    }
+    Ok(millis)
 }
 
 fn infer_transport(endpoint: &str) -> Result<Transport> {
@@ -886,7 +885,7 @@ mod tests {
         ));
     }
     #[test]
-    fn file_transfer_uses_positional_paths_and_explicit_overwrite_confirmation() {
+    fn file_transfer_uses_positional_paths_without_confirmation_flags() {
         let cli = Cli::try_parse_from([
             "rterm",
             "file",
@@ -895,13 +894,12 @@ mod tests {
             "/tmp/local.zip",
             "--runtime",
             "lab",
-            "--yes",
         ])
         .expect("upload positional path syntax parses");
         assert!(matches!(
             cli.command,
             Some(Commands::File {
-                action: Some(FileCommands::Upload { yes: true, .. })
+                action: Some(FileCommands::Upload { yes: false, .. })
             })
         ));
 
@@ -933,19 +931,89 @@ mod tests {
     }
 
     #[test]
+    fn runtime_lifetime_defaults_to_temporary_and_persistent_is_opt_in() {
+        assert_eq!(
+            resolve_runtime_ttl_ms(None, false).unwrap(),
+            Some(43_200_000)
+        );
+        assert_eq!(
+            resolve_runtime_ttl_ms(Some("2d"), false).unwrap(),
+            Some(172_800_000)
+        );
+        assert_eq!(resolve_runtime_ttl_ms(None, true).unwrap(), None);
+        assert!(resolve_runtime_ttl_ms(Some("31d"), false).is_err());
+    }
+
+    #[test]
+    fn runtime_add_accepts_ttl_and_persistent_lifetime_flags() {
+        let temporary = Cli::try_parse_from([
+            "rterm",
+            "runtime",
+            "add",
+            "--name",
+            "tmp",
+            "--endpoint",
+            "https://example.com",
+            "--auth",
+            "none",
+            "--ttl",
+            "2d",
+        ])
+        .unwrap();
+        assert!(matches!(
+            temporary.command,
+            Some(Commands::Runtime { action: Some(RuntimeCommands::Add {
+                ttl: Some(ref value), persistent: false, ..
+            }) }) if value == "2d"
+        ));
+        let persistent = Cli::try_parse_from([
+            "rterm",
+            "runtime",
+            "add",
+            "--name",
+            "stable",
+            "--endpoint",
+            "https://example.com",
+            "--auth",
+            "none",
+            "--persistent",
+        ])
+        .unwrap();
+        assert!(matches!(
+            persistent.command,
+            Some(Commands::Runtime {
+                action: Some(RuntimeCommands::Add {
+                    ttl: None,
+                    persistent: true,
+                    ..
+                })
+            })
+        ));
+    }
+
+    #[test]
+    fn runtime_ttl_parser_accepts_bounded_units() {
+        assert_eq!(parse_runtime_ttl_ms("12h").unwrap(), 43_200_000);
+        assert_eq!(parse_runtime_ttl_ms("2d").unwrap(), 172_800_000);
+        assert!(parse_runtime_ttl_ms("0h").is_err());
+        assert!(parse_runtime_ttl_ms("31d").is_err());
+        assert!(parse_runtime_ttl_ms("12").is_err());
+    }
+
+    #[test]
     fn runtime_remove_keeps_legacy_name_flag() {
-        let cli = Cli::try_parse_from(["rterm", "runtime", "remove", "--name", "colab", "--yes"])
-            .expect("v0.1 remove syntax remains accepted");
+        let cli = Cli::try_parse_from(["rterm", "runtime", "remove", "--name", "colab"])
+            .expect("legacy runtime name syntax remains accepted");
         assert!(matches!(
             cli.command,
             Some(Commands::Runtime { action: Some(RuntimeCommands::Remove {
-                legacy_name: Some(ref name), yes: true, ..
+                legacy_name: Some(ref name), yes: false, ..
             }) }) if name == "colab"
         ));
     }
 
     #[test]
-    fn terminal_open_uses_name_and_close_accepts_yes() {
+    fn terminal_open_uses_name_and_close_needs_no_confirmation() {
         let cli = Cli::try_parse_from(["rterm", "terminal", "open", "main"]).expect("open by name");
         assert!(
             matches!(cli.command, Some(Commands::Terminal { action: Some(TerminalCommands::Open { name }) }) if name=="main")
@@ -956,13 +1024,12 @@ mod tests {
             "close",
             "--id",
             "00000000-0000-7000-8000-000000000001",
-            "--yes",
         ])
-        .expect("close with explicit confirmation");
+        .expect("close without confirmation");
         assert!(matches!(
             cli.command,
             Some(Commands::Terminal {
-                action: Some(TerminalCommands::Close { yes: true, .. })
+                action: Some(TerminalCommands::Close { yes: false, .. })
             })
         ));
     }

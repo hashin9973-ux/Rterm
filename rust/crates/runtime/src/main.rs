@@ -24,10 +24,10 @@ struct Args {
     #[arg(long, default_value_os_t = default_token_path())]
     token_file: PathBuf,
 
-    /// Disable client authentication for a public shared room inside a disposable Colab runtime.
-    /// This does not read or create the agent token file. Anyone with the tunnel URL gets full access.
-    #[arg(long)]
-    anonymous_colab: bool,
+    /// Disable agent authentication for an isolated, disposable shared runtime.
+    /// Anyone holding the endpoint URL gets full PTY and file-transfer access.
+    #[arg(long = "anonymous", alias = "anonymous-colab")]
+    anonymous: bool,
 
     /// Maximum retained PTY payload bytes per terminal before aggregate partitioning.
     #[arg(long, default_value_t = 1024 * 1024)]
@@ -60,12 +60,31 @@ fn default_token_path() -> PathBuf {
     home.join(".config").join("rterm").join("agent.token")
 }
 
-fn load_agent_token(path: &Path, anonymous_colab: bool) -> Result<Option<String>> {
-    if anonymous_colab {
+fn load_agent_token(path: &Path, anonymous: bool) -> Result<Option<String>> {
+    if anonymous {
         Ok(None)
     } else {
         load_or_create_token(path).map(Some)
     }
+}
+
+#[cfg(unix)]
+async fn shutdown_signal() -> Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    tokio::select! {
+        _ = terminate.recv() => {},
+        _ = interrupt.recv() => {},
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn shutdown_signal() -> Result<()> {
+    tokio::signal::ctrl_c().await?;
+    Ok(())
 }
 
 fn load_or_create_token(path: &Path) -> Result<String> {
@@ -128,7 +147,7 @@ async fn main() -> Result<()> {
         );
     }
 
-    let token = load_agent_token(&args.token_file, args.anonymous_colab)?;
+    let token = load_agent_token(&args.token_file, args.anonymous)?;
     let hostname = hostname::get()
         .ok()
         .and_then(|value| value.into_string().ok())
@@ -150,7 +169,7 @@ async fn main() -> Result<()> {
     let listener = TcpListener::bind(args.listen).await?;
     info!(
         listen = %args.listen,
-        authentication = if args.anonymous_colab { "anonymous-colab" } else { "bearer" },
+        authentication = if args.anonymous { "anonymous" } else { "bearer" },
         runtime_instance_id = %manager.runtime_info().runtime_instance_id,
         max_sessions = args.max_sessions.clamp(1, 256),
         per_terminal_output_bytes = per_terminal_budget,
@@ -161,9 +180,22 @@ async fn main() -> Result<()> {
         "starting rterm agent"
     );
 
-    match token {
-        Some(token) => serve_with_limits(listener, token, manager, server_limits).await,
-        None => serve_anonymous_with_limits(listener, manager, server_limits).await,
+    let server_manager = manager.clone();
+    let server = async move {
+        match token {
+            Some(token) => serve_with_limits(listener, token, server_manager, server_limits).await,
+            None => serve_anonymous_with_limits(listener, server_manager, server_limits).await,
+        }
+    };
+    tokio::select! {
+        result = server => result,
+        signal = shutdown_signal() => {
+            signal?;
+            info!("shutdown signal received; closing all owned PTYs");
+            let closed = manager.shutdown().await;
+            info!(closed_terminals = closed, "agent shutdown complete");
+            Ok(())
+        }
     }
 }
 
@@ -172,9 +204,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn anonymous_colab_flag_is_disabled_by_default() {
+    fn anonymous_mode_is_disabled_by_default() {
         let args = Args::try_parse_from(["rterm-agent"]).expect("parse default agent args");
-        assert!(!args.anonymous_colab);
+        assert!(!args.anonymous);
+    }
+
+    #[test]
+    fn anonymous_cli_flag_is_provider_neutral_and_legacy_alias_remains() {
+        let args = Args::try_parse_from(["rterm-agent", "--anonymous"])
+            .expect("parse provider-neutral anonymous flag");
+        assert!(args.anonymous);
+        let legacy =
+            Args::try_parse_from(["rterm-agent", "--anonymous-colab"]).expect("parse legacy alias");
+        assert!(legacy.anonymous);
     }
 
     #[test]

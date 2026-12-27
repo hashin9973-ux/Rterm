@@ -46,42 +46,33 @@ RTERM
 Select:
 ```
 
-Use ↑/↓ to move through options; the current selection is shown beside the prompt. Press Enter to select, or press 1-9 as a shortcut. Esc or 0 goes back; q goes back (or exits from Home); ? shows keyboard help. The menu guides you through runtime selection, creating or attaching to terminals, and file transfers.
+Use the Up/Down arrows to move through options; the current selection is shown beside the prompt. Press Enter to select, or press 1-9 as a shortcut. Esc or 0 goes back; q goes back (or exits from Home); ? shows keyboard help. The menu guides you through runtime selection, creating or attaching to terminals, and file transfers.
 
 The command line remains available for scripts and advanced use. In an interactive terminal, incomplete commands such as `rterm runtime add`, `rterm terminal new`, `rterm file upload` and `rterm file download` guide you through missing values. Redirected and CI execution never prompts. `--help` and `--version` always print normal CLI output.
 
-## Quick start: Google Colab
+## Temporary Linux runtime
+
+Rterm connects to Linux agents through an endpoint. The endpoint may be a stable HTTPS/WSS host or a temporary tunnel. A tunnel is network transport infrastructure, not a runtime type.
 
 1. Install Rterm using the Windows instructions above.
-2. Open the [Rterm Colab bootstrap notebook](https://colab.research.google.com/github/hashin9973-ux/Rterm/blob/main/notebooks/Rterm-Colab.ipynb).
-3. Run the notebook's start cell. It downloads the pinned Linux agent, verifies its SHA-256, starts it on loopback, launches a Cloudflare Quick Tunnel and prints the public HTTPS URL.
-4. Add the runtime:
+2. Open the Rterm Linux Runtime notebook in any supported Linux Jupyter environment:
+   https://github.com/hashin9973-ux/Rterm/blob/main/notebooks/Rterm-Linux-Runtime.ipynb
+3. Run its supervisor cell. The cell remains active while it owns the Linux agent and temporary HTTPS tunnel. Use the Stop runtime button (or interrupt the cell) to stop both.
+4. Copy the temporary HTTPS endpoint printed by the notebook and register it:
 
-```powershell
-rterm runtime add --name colab --endpoint https://<your-quick-tunnel-host> --preset colab --auth none
-```
-
-This command normalizes the HTTPS origin to the WebSocket endpoint `wss://HOST/ws`. Anonymous mode is explicit: everyone who can reach the endpoint shares the same PTYs and file-transfer access.
-
-To set it as the default runtime:
-
-```powershell
-rterm runtime default colab
-```
-
-Then type `rterm` and choose **Open a terminal**, or use direct commands:
-
-```powershell
-rterm terminal new --runtime colab --name main --shell /bin/bash --cwd /content
+~~~powershell
+rterm runtime add --name linux-temp --endpoint https://<temporary-host> --auth none --ttl 12h
+rterm terminal new --runtime linux-temp --name main --shell /bin/bash --cwd /home/user
 rterm terminal open main
-rterm terminal list --runtime colab
-```
+~~~
 
-The terminal's stable ID is shown after creation. Exact-ID attachment remains available:
+No preset is required. HTTPS is normalized to WSS /ws; transport, authentication and lifetime are independent. New runtime profiles are temporary by default with a 12-hour renewable lease. A successful connection renews the lease. Expired profiles and their saved terminal/runtime records are pruned automatically when Rterm next starts or lists runtimes. Existing generic and SSH profiles remain persistent. Legacy notebook-tunnel profiles receive a one-time 12-hour lease because they represent disposable runtimes. Use --persistent only for endpoints that should remain saved indefinitely, or set a different duration with --ttl 2d.
 
-```powershell
-rterm terminal attach --id <terminal-uuid>
-```
+The notebook generates a unique local runtime-profile name from each tunnel session, so restarting it does not collide with the previous profile. Those old profiles expire automatically. It uses Cloudflare's temporary tunnel service to expose the loopback-only agent. The generated hostname is an ephemeral network address, not a runtime identifier. The same notebook works in any compatible Linux Jupyter environment.
+
+**Security:** no agent login is enabled for this temporary endpoint. Anyone holding the URL has full access to all PTYs and files in that runtime. Do not mount Google Drive, credentials, API keys, private datasets or sensitive files. Stop the supervisor cell when finished.
+
+Routine runtime removal, PTY close and atomic file replacement do not ask for confirmation. File transfers verify SHA-256 and replace the destination only after a complete transfer.
 
 ## Direct command examples
 
@@ -98,16 +89,16 @@ rterm runtime list
 rterm runtime show server
 rterm runtime test server
 rterm runtime default server
-rterm runtime remove server --yes
+rterm runtime remove server
 ```
 
-Endpoint schemes infer transport: `https://` and `wss://` select WebSocket; `ssh://` selects SSH forwarding. You can supply `--transport websocket|ssh` explicitly. Bearer is the safe default. Tokens are requested through a hidden prompt or supplied using a one-shot `--token-stdin` input line; they are never accepted as command-line arguments or stored in endpoint URLs. The old `--provider` option remains temporarily as a hidden compatibility alias.
+Endpoint schemes infer transport: `https://` and `wss://` select WebSocket; `ssh://` selects SSH forwarding. You can supply `--transport websocket|ssh` explicitly. Bearer is the safe default. Tokens are requested through a hidden prompt or supplied using a one-shot `--token-stdin` input line; they are never accepted as command-line arguments or stored in endpoint URLs.
 
 ### Terminals
 
 ```powershell
-rterm terminal new --runtime colab --name main --shell /bin/bash --cwd /content
-rterm terminal list --runtime colab
+rterm terminal new --runtime linux-temp --name main --shell /bin/bash --cwd /home/user
+rterm terminal list --runtime linux-temp
 rterm terminal open main
 rterm terminal attach --id <terminal-uuid>
 rterm terminal close --id <terminal-uuid>
@@ -118,28 +109,28 @@ A terminal name must resolve uniquely in the local registry; all agent operation
 ### File transfer
 
 ```powershell
-rterm file upload .\input.zip /content/input.zip --runtime colab
-rterm file download /content/output.zip .\output.zip --runtime colab
+rterm file upload .\input.zip /tmp/input.zip --runtime linux-temp
+rterm file download /tmp/output.zip .\output.zip --runtime linux-temp
 ```
 
 If only one runtime exists, Rterm can select it automatically. Otherwise set a default runtime or pass `--runtime NAME`. Transfers use bounded binary WebSocket frames. Uploads and downloads verify the whole-file SHA-256; local destinations are replaced only after successful verification.
 
 ## Public-room security model
 
-Colab's anonymous mode has no per-user identity or privacy. **Anyone who can reach the Quick Tunnel endpoint can access every terminal and all file-transfer operations in that runtime.** The URL is a public locator, not a private account or authorization boundary.
+Anonymous mode has no per-user identity or privacy. **Anyone who can reach the temporary tunnel endpoint can access every terminal and all file-transfer operations in that runtime.** The URL is a public locator, not a private account or authorization boundary.
 
-Use only in a disposable Colab runtime. Do not mount Google Drive or attach credentials, API keys, private datasets or other sensitive files. Stop the notebook tunnel cell when finished. Starting a new Quick Tunnel creates a different hostname; the previous URL stops working when its process stops.
+Use only in a disposable Linux runtime. Do not mount Google Drive or attach credentials, API keys, private datasets or other sensitive files. Keep the notebook supervisor cell running while connected and use its Stop runtime button when finished. Starting a new temporary tunnel creates a different hostname; the previous URL stops working when its process stops.
 
 SSH and Bearer-authenticated WebSocket profiles continue to use the operating-system credential manager and Bearer authorization. The SSH adapter requires strict host-key verification and public-key authentication; it does not enable password-based SSH.
 
-Cloudflare documents Quick Tunnels as temporary testing/development endpoints with no uptime guarantee: [Quick Tunnels documentation](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/).
+Cloudflare documents temporary tunnels as temporary testing/development endpoints with no uptime guarantee: [temporary tunnels documentation](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/).
 
 ## Windows release assets
 
-- `rterm.exe` — native Windows terminal client.
-- `rterm-agent.exe` — Windows PTY agent for authenticated generic/SSH use.
-- `rterm-agent-linux-x86_64` — pinned Linux agent used by the Colab notebook.
-- `SHA256SUMS.txt` — SHA-256 checksums for the individual binaries.
+- rterm.exe - native Windows terminal client.
+- rterm-agent.exe - Windows PTY agent for authenticated WebSocket/SSH use.
+- rterm-agent-linux-x86_64 - pinned Linux agent used by the Linux Runtime notebook.
+- SHA256SUMS.txt - SHA-256 checksums for the individual binaries.
 
 The installer checks the downloaded Windows executable hashes before installing. Manual downloads can be checked with `Get-FileHash -Algorithm SHA256`.
 
@@ -166,6 +157,6 @@ The protocol and client implementation are in `rust/crates/`. Detailed architect
 
 ## Scope and limitations
 
-Colab runtime reset destroys its PTYs; client disconnection alone does not. Quick Tunnels are ephemeral and are not a production hosting or multi-tenant security boundary. Rterm does not provide stable-hostname tunnelling, multi-user authorization, remote directory synchronization or a background reconnect daemon.
+The Linux notebook supervisor owns its tunnel and agent processes; stopping the cell terminates both and the agent-owned PTYs. Temporary runtime profiles expire and are pruned automatically. Temporary tunnels are ephemeral and are not a production hosting or multi-tenant security boundary. Rterm does not provide stable-hostname tunnelling, multi-user authorization, remote directory synchronization or a background reconnect daemon.
 
 The repository is licensed under MIT; see [LICENSE](LICENSE).

@@ -18,6 +18,7 @@ rpassword.workspace = true
 rusqlite.workspace = true
 rterm-protocol = { path = "../protocol" }
 rterm-runtime = { path = "../runtime" }
+rustls.workspace = true
 serde.workspace = true
 sha2.workspace = true
 serde_json.workspace = true

@@ -868,8 +868,12 @@ pub async fn attach_terminal(registry: &Registry, terminal_id: Uuid) -> Result<(
         .context("could not start keyboard reader")?;
 
     let mut last_cursor = record.last_output_seq;
+    let mut lease_heartbeat = tokio::time::interval(Duration::from_secs(60 * 60));
     loop {
         tokio::select! {
+            _ = lease_heartbeat.tick() => {
+                registry.renew_runtime_lease(profile.profile_id)?;
+            }
             message = reader.next() => {
                 let message = match message {
                     Some(Ok(message)) => message,
