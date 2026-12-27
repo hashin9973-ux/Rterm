@@ -1,4 +1,4 @@
-use crate::registry::{Registry, RuntimeProfile};
+﻿use crate::registry::{Registry, RuntimeProfile};
 use crate::ssh::SshTunnel;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -33,12 +33,12 @@ pub async fn connect_profile(
     registry: &Registry,
     profile: &RuntimeProfile,
 ) -> Result<(AgentSocket, RuntimeInfo, Option<SshTunnel>)> {
-    let token = if profile.provider == "colab-anonymous" {
+    let token = if profile.auth_mode == "none" {
         None
     } else {
         Some(registry.runtime_token(profile)?)
     };
-    let (endpoint, mut ssh_tunnel) = if profile.provider == "ssh" {
+    let (endpoint, mut ssh_tunnel) = if profile.transport == "ssh" {
         let tunnel = SshTunnel::start(&profile.endpoint).await?;
         (tunnel.websocket_endpoint(), Some(tunnel))
     } else {
@@ -85,6 +85,12 @@ pub async fn connect_profile(
         }
         other => bail!("unexpected agent handshake response: {other:?}"),
     }
+}
+
+pub async fn test_runtime(registry: &Registry, runtime_name: &str) -> Result<RuntimeInfo> {
+    let profile = registry.runtime_by_name(runtime_name)?;
+    let (_socket, runtime, _ssh_tunnel) = connect_profile(registry, &profile).await?;
+    Ok(runtime)
 }
 
 fn set_authorization_header(headers: &mut HeaderMap, token: Option<&str>) -> Result<()> {

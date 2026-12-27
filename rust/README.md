@@ -1,4 +1,4 @@
-﻿# Rterm â€” multi-runtime Linux terminal
+# Rterm â€” multi-runtime Linux terminal
 
 Rterm is a Rust-native Windows control application and Linux PTY agent. It is a standalone terminal manager, not a protocol-specific AI integration.
 
@@ -14,7 +14,7 @@ Rterm is a Rust-native Windows control application and Linux PTY agent. It is a 
 - Runtime credentials are stored through the operating-system credential manager.
 - The versioned JSON-over-WebSocket protocol accepts exact TerminalIds and can be used by other programs without requiring MCP or a specific agent framework.
 
-The legacy Python client, installer and notebook are maintained separately; they are not included in this native Rust repository.
+The legacy Python client and compatibility notebook remain maintained separately. The native Windows client installer is the root-level install.ps1 script.
 
 ## Build
 
@@ -55,11 +55,16 @@ These limits cover retained decoded PTY payload and serialized per-connection ap
 
 ## Register a runtime
 
-    rterm runtime add --name lab-ssh --provider ssh --endpoint ssh://user@linux-host:22/7447
-    rterm runtime add --name lab-colab --provider colab --endpoint https://<quick-tunnel-host>
+    rterm runtime add --name lab-ssh --endpoint ssh://user@linux-host:22/7447 --auth bearer
+    rterm runtime add --name lab-colab --endpoint https://<quick-tunnel-host> --preset colab --auth none
     rterm runtime list
+    rterm runtime default lab-colab
 
-The Colab command accepts the Quick Tunnel HTTPS origin, converts it to WSS `/ws`, and registers without a prompt or credential-store entry. This endpoint is a public shared room, not a private pairing secret. Generic and SSH profiles still prompt for an agent token and store it in the OS credential manager. Plain ws:// endpoints are permitted only for loopback addresses.
+Endpoint schemes infer transport: ssh:// selects SSH forwarding; https:// and wss:// select WebSocket. HTTPS is normalized to secure WSS /ws. Plain ws:// is permitted only for loopback addresses. Use --transport websocket|ssh to override inference.
+
+Bearer is the safe default and is stored in the OS credential manager. In interactive use, the token is requested through a hidden prompt. Scripts may supply exactly one token line through --token-stdin; tokens are never accepted in command arguments or endpoint URLs.
+
+Agent authentication is independent of the preset. --auth none is an explicit opt-in and creates an unauthenticated shared room; the colab preset does not silently select anonymous access. SSH currently requires Bearer agent authentication and retains strict OpenSSH host-key checking and public-key authentication.
 
 ### SSH endpoint and transport
 
@@ -75,31 +80,41 @@ The remote rterm-agent must already be running on 127.0.0.1 under a supervisor i
 
 ### Colab
 
-The Colab bootstrap must run the Linux rterm-agent with `--anonymous-colab` and expose its loopback listener through a Quick Tunnel. Register the printed HTTPS origin with `--provider colab`. No login, pairing code or bearer token is used. Anyone who obtains the URL can operate every terminal and transfer files in the same runtime. Do not mount Google Drive, credentials or unrelated data into this public runtime. A new Colab VM is a new RuntimeInstanceId; its old PTYs cannot be recovered.
+The Colab bootstrap must run the Linux rterm-agent with --anonymous-colab and expose its loopback listener through a Quick Tunnel. Register the printed HTTPS origin with --preset colab --auth none. No login, pairing code or Bearer token is used for this explicitly anonymous profile. Anyone who can reach the URL can operate every terminal and transfer files in the same runtime. Do not mount Google Drive, credentials or unrelated data into this public runtime. A new Colab VM is a new RuntimeInstanceId; its old PTYs cannot be recovered.
 
 ## Commands
 
-    rterm runtime add --name NAME --provider ssh|colab|generic --endpoint ENDPOINT (Colab accepts the Quick Tunnel HTTPS origin)
-    rterm runtime list [--json]
-    rterm runtime remove --name NAME
+    rterm                                      # interactive home menu on a TTY
+    rterm --help
+    rterm doctor
 
-    rterm terminal create --runtime PROFILE --name UNIQUE_NAME [--shell /bin/bash] [--cwd /content] [--json]
+    rterm runtime add --name NAME --endpoint ENDPOINT [--transport websocket|ssh] [--auth bearer|none]
+    rterm runtime list [--json]
+    rterm runtime show NAME
+    rterm runtime test NAME
+    rterm runtime default [NAME]
+    rterm runtime remove NAME [--yes]
+
+    rterm terminal new --runtime PROFILE --name UNIQUE_NAME [--shell /bin/bash] [--cwd /content]
     rterm terminal list [--runtime PROFILE] [--json]
+    rterm terminal open UNIQUE_NAME
     rterm terminal attach --id TERMINAL_UUID
     rterm terminal read --id TERMINAL_UUID --after-seq 0
     rterm terminal write --id TERMINAL_UUID   # reads bytes from stdin
-    rterm terminal close --id TERMINAL_UUID
+    rterm terminal close --id TERMINAL_UUID [--yes]
 
-Terminal names are for discovery. TerminalId is the canonical machine identity. Use --json for stable machine-readable inventory. Write reads from stdin so command text is not copied into process arguments.
+Use rterm runtime add and rterm terminal new without all required options in an interactive terminal to receive guided prompts. Non-interactive shells and CI never prompt. For automation use explicit arguments, --token-stdin for a one-line Bearer token, and --yes when removing a runtime, closing a terminal, or replacing an existing file.
+
+Terminal names are for discovery. TerminalId is the canonical machine identity. The terminal open NAME command resolves a unique local name to an immutable TerminalId before attaching. Use --json for stable machine-readable inventory.
 
 ## File transfer
 
-File transfer is part of the native Rterm client and uses the same provider-specific connection policy as terminal control. File payloads travel as bounded binary WebSocket frames, not Base64 JSON or PTY keystrokes. A file transfer uses a dedicated WebSocket connection: the agent rejects upload/download requests on a connection that currently has terminal attachments, preventing file chunks from being confused with live terminal output. Each CLI file command opens its own connection. Colab anonymous mode does not add Authorization to these file-transfer connections.
+File transfer is part of the native Rterm client and uses the same transport and agent-authentication policy as terminal control. File payloads travel as bounded binary WebSocket frames, not Base64 JSON or PTY keystrokes. A file transfer uses a dedicated WebSocket connection: the agent rejects upload/download requests on a connection that currently has terminal attachments, preventing file chunks from being confused with live terminal output. Each CLI file command opens its own connection. Colab anonymous mode does not add Authorization to these file-transfer connections.
 
 Upload and download one file:
 
-    rterm file upload --runtime lab-colab .\model.zip /content/model.zip
-    rterm file download --runtime lab-colab /content/output.zip .\output.zip
+    rterm file upload model.zip /content/model.zip --runtime lab-colab [--yes]
+    rterm file download /content/output.zip output.zip --runtime lab-colab [--yes]
 
 The upload command reads the local file in 1 MiB chunks by default. The agent accepts chunks up to 8 MiB and atomically renames a sibling temporary file only after the declared byte count and SHA-256 match. The download command requests 1 MiB chunks by default (configurable with --chunk-bytes); the agent may reduce the chunk size to fit the connection's bounded outbound-byte budget. The client streams each chunk into a sibling local temporary file, verifies total size and SHA-256 against the completion event, preserves the remote POSIX mode where supported, and atomically replaces the destination only after successful verification. Interrupted, truncated, mutated or hash-mismatched transfers remove the temporary file and leave an existing destination untouched.
 
@@ -135,4 +150,4 @@ External clients must check the agent response and input acknowledgment. If a wr
 
 Generic and SSH agent modes require a bearer token on every WebSocket handshake. The local app stores those tokens in the OS credential manager; the agent stores its token in a restricted runtime file. The explicit `--anonymous-colab` mode has no client authentication on shell or file-transfer WebSockets: anyone with the Quick Tunnel URL gets full shared-room access. Use it only inside the disposable Colab VM and do not mount Drive or unrelated credentials. The agent always binds to loopback; the tunnel provides WSS transport. This is public access, not private access.
 
-This is the first public native release. Colab startup, pinned agent download, Quick Tunnel lifecycle and stop controls are implemented in ../notebooks/Rterm-Colab.ipynb. SSH remote-agent bootstrap and supervision remain separate integration work. Registered provider names are connection labels, not proof that automated provider bootstrap has been implemented.
+This is the first public native release. Colab startup, pinned agent download, Quick Tunnel lifecycle and stop controls are implemented in ../notebooks/Rterm-Colab.ipynb. SSH remote-agent bootstrap and supervision remain separate integration work. Runtime presets are bootstrap labels, not transport or authentication switches. The old --provider flag is a deprecated compatibility alias.

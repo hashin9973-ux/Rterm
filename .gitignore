@@ -6,3 +6,7 @@ release-assets/
 *.db-wal
 **/__pycache__/
 *.py[cod]
+
+# Locally built release bundles are attached to GitHub Releases, not committed.
+release-build/
+rust/target-linux/

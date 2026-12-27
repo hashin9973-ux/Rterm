@@ -12,8 +12,11 @@ const KEYRING_SERVICE: &str = "com.ethos.rterm";
 pub struct RuntimeProfile {
     pub profile_id: Uuid,
     pub name: String,
-    pub provider: String,
+    pub transport: String,
+    pub auth_mode: String,
+    pub preset: Option<String>,
     pub endpoint: String,
+    pub credential_ref: String,
 }
 
 #[derive(Debug, Clone)]
@@ -55,170 +58,204 @@ impl Registry {
     }
 
     fn initialize(&self) -> Result<()> {
-        const SCHEMA_VERSION: i64 = 1;
+        const SCHEMA_VERSION: i64 = 2;
 
         let mut connection = self.connect()?;
         connection.execute_batch("PRAGMA journal_mode=WAL;")?;
-        let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let mut version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version > SCHEMA_VERSION {
             bail!(
                 "registry schema version {version} is newer than this application supports ({SCHEMA_VERSION})"
             );
         }
-        if version == SCHEMA_VERSION {
-            return Ok(());
-        }
 
-        // Version 1 adds a durable runtime-instance ledger. The migration is
-        // transactional and backfills instances referenced by existing terminals.
-        let transaction = connection.transaction()?;
-        transaction.execute_batch(
-            "CREATE TABLE IF NOT EXISTS runtime_profiles (
-                 profile_id TEXT PRIMARY KEY NOT NULL,
-                 name TEXT NOT NULL COLLATE NOCASE UNIQUE,
-                 provider TEXT NOT NULL,
-                 endpoint TEXT NOT NULL,
-                 credential_ref TEXT NOT NULL,
-                 created_at_unix_ms INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS runtime_instances (
-                 instance_id TEXT PRIMARY KEY NOT NULL,
-                 runtime_profile_id TEXT NOT NULL REFERENCES runtime_profiles(profile_id) ON DELETE CASCADE,
-                 agent_version TEXT NOT NULL,
-                 protocol_version INTEGER NOT NULL,
-                 hostname TEXT NOT NULL,
-                 os TEXT NOT NULL,
-                 architecture TEXT NOT NULL,
-                 capabilities_json TEXT NOT NULL,
-                 state TEXT NOT NULL,
-                 first_seen_at_unix_ms INTEGER NOT NULL,
-                 last_seen_at_unix_ms INTEGER NOT NULL,
-                 lost_at_unix_ms INTEGER
-             );
-             CREATE TABLE IF NOT EXISTS terminals (
-                 terminal_id TEXT PRIMARY KEY NOT NULL,
-                 runtime_profile_id TEXT NOT NULL REFERENCES runtime_profiles(profile_id) ON DELETE CASCADE,
-                 runtime_instance_id TEXT NOT NULL,
-                 name TEXT NOT NULL COLLATE NOCASE UNIQUE,
-                 status TEXT NOT NULL,
-                 shell TEXT NOT NULL,
-                 cwd TEXT NOT NULL,
-                 last_output_seq INTEGER NOT NULL DEFAULT 0,
-                 created_at_unix_ms INTEGER NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS idx_terminals_profile
-                 ON terminals(runtime_profile_id);
-             CREATE INDEX IF NOT EXISTS idx_terminals_instance
-                 ON terminals(runtime_instance_id);
-             CREATE INDEX IF NOT EXISTS idx_runtime_instances_profile
-                 ON runtime_instances(runtime_profile_id);",
-        )?;
+        if version == 0 {
+            let transaction = connection.transaction()?;
+            transaction.execute_batch(
+                "CREATE TABLE IF NOT EXISTS runtime_profiles (
+                     profile_id TEXT PRIMARY KEY NOT NULL,
+                     name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                     provider TEXT NOT NULL,
+                     endpoint TEXT NOT NULL,
+                     credential_ref TEXT NOT NULL,
+                     created_at_unix_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS runtime_instances (
+                     instance_id TEXT PRIMARY KEY NOT NULL,
+                     runtime_profile_id TEXT NOT NULL REFERENCES runtime_profiles(profile_id) ON DELETE CASCADE,
+                     agent_version TEXT NOT NULL,
+                     protocol_version INTEGER NOT NULL,
+                     hostname TEXT NOT NULL,
+                     os TEXT NOT NULL,
+                     architecture TEXT NOT NULL,
+                     capabilities_json TEXT NOT NULL,
+                     state TEXT NOT NULL,
+                     first_seen_at_unix_ms INTEGER NOT NULL,
+                     last_seen_at_unix_ms INTEGER NOT NULL,
+                     lost_at_unix_ms INTEGER
+                 );
+                 CREATE TABLE IF NOT EXISTS terminals (
+                     terminal_id TEXT PRIMARY KEY NOT NULL,
+                     runtime_profile_id TEXT NOT NULL REFERENCES runtime_profiles(profile_id) ON DELETE CASCADE,
+                     runtime_instance_id TEXT NOT NULL,
+                     name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                     status TEXT NOT NULL,
+                     shell TEXT NOT NULL,
+                     cwd TEXT NOT NULL,
+                     last_output_seq INTEGER NOT NULL DEFAULT 0,
+                     created_at_unix_ms INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_terminals_profile
+                     ON terminals(runtime_profile_id);
+                 CREATE INDEX IF NOT EXISTS idx_terminals_instance
+                     ON terminals(runtime_instance_id);
+                 CREATE INDEX IF NOT EXISTS idx_runtime_instances_profile
+                     ON runtime_instances(runtime_profile_id);",
+            )?;
 
-        let inconsistent: bool = transaction.query_row(
-            "SELECT EXISTS(
-                 SELECT 1
+            let inconsistent: bool = transaction.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM terminals
+                     GROUP BY runtime_instance_id
+                     HAVING COUNT(DISTINCT runtime_profile_id) > 1
+                 )",
+                [],
+                |row| row.get(0),
+            )?;
+            if inconsistent {
+                bail!("registry contains a RuntimeInstanceId assigned to multiple profiles");
+            }
+
+            transaction.execute(
+                "INSERT OR IGNORE INTO runtime_instances(
+                     instance_id,runtime_profile_id,agent_version,protocol_version,
+                     hostname,os,architecture,capabilities_json,state,
+                     first_seen_at_unix_ms,last_seen_at_unix_ms,lost_at_unix_ms
+                 )
+                 SELECT runtime_instance_id,runtime_profile_id,'unknown',0,
+                        'unknown','unknown','unknown','[]','unknown',
+                        MIN(created_at_unix_ms),MAX(created_at_unix_ms),NULL
                  FROM terminals
-                 GROUP BY runtime_instance_id
-                 HAVING COUNT(DISTINCT runtime_profile_id) > 1
-             )",
-            [],
-            |row| row.get(0),
-        )?;
-        if inconsistent {
-            bail!("registry contains a RuntimeInstanceId assigned to multiple profiles");
+                 GROUP BY runtime_instance_id,runtime_profile_id",
+                [],
+            )?;
+            transaction.pragma_update(None, "user_version", 1_i64)?;
+            transaction.commit()?;
+            version = 1;
         }
 
-        transaction.execute(
-            "INSERT OR IGNORE INTO runtime_instances(
-                 instance_id,runtime_profile_id,agent_version,protocol_version,
-                 hostname,os,architecture,capabilities_json,state,
-                 first_seen_at_unix_ms,last_seen_at_unix_ms,lost_at_unix_ms
-             )
-             SELECT runtime_instance_id,runtime_profile_id,'unknown',0,
-                    'unknown','unknown','unknown','[]','unknown',
-                    MIN(created_at_unix_ms),MAX(created_at_unix_ms),NULL
-             FROM terminals
-             GROUP BY runtime_instance_id,runtime_profile_id",
-            [],
-        )?;
-        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        transaction.commit()?;
+        if version == 1 {
+            // Schema v2 separates connection transport and agent authentication
+            // while retaining the original provider column as migration provenance.
+            let transaction = connection.transaction()?;
+            transaction.execute_batch(
+                "ALTER TABLE runtime_profiles
+                     ADD COLUMN transport TEXT NOT NULL DEFAULT 'websocket';
+                 ALTER TABLE runtime_profiles
+                     ADD COLUMN auth_mode TEXT NOT NULL DEFAULT 'bearer';
+                 ALTER TABLE runtime_profiles
+                     ADD COLUMN preset TEXT;
+                 CREATE TABLE IF NOT EXISTS app_settings (
+                     setting_key TEXT PRIMARY KEY NOT NULL,
+                     setting_value TEXT NOT NULL
+                 );",
+            )?;
+            transaction.execute(
+                "UPDATE runtime_profiles
+                 SET transport=CASE WHEN provider='ssh' THEN 'ssh' ELSE 'websocket' END,
+                     auth_mode=CASE WHEN provider='colab-anonymous' THEN 'none' ELSE 'bearer' END,
+                     preset=CASE WHEN provider IN ('colab','colab-anonymous') THEN 'colab' ELSE NULL END",
+                [],
+            )?;
+            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            transaction.commit()?;
+            version = SCHEMA_VERSION;
+        }
+
+        if version != SCHEMA_VERSION {
+            bail!("registry migration did not reach schema version {SCHEMA_VERSION}");
+        }
         Ok(())
     }
 
-    pub fn add_anonymous_colab_runtime(
+    pub fn add_runtime_profile(
         &self,
         name: &str,
+        transport: &str,
+        auth_mode: &str,
+        preset: Option<&str>,
         endpoint: &str,
+        token: Option<&str>,
     ) -> Result<RuntimeProfile> {
         validate_name(name, 80, "runtime")?;
-        let endpoint = normalize_colab_endpoint(endpoint)?;
-        validate_endpoint("colab-anonymous", &endpoint)?;
-        let profile_id = Uuid::now_v7();
-        let credential_ref = format!("anonymous:{profile_id}");
-        self.connect()?.execute(
-            "INSERT INTO runtime_profiles(profile_id,name,provider,endpoint,credential_ref,created_at_unix_ms)
-             VALUES(?1,?2,'colab-anonymous',?3,?4,?5)",
-            params![
-                profile_id.to_string(),
-                name.trim(),
-                endpoint,
-                credential_ref,
-                now_ms() as i64
-            ],
-        ).map_err(|error| {
-            if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
-                anyhow!("a runtime with that name already exists")
-            } else {
-                anyhow!(error)
-            }
-        })?;
-
-        Ok(RuntimeProfile {
-            profile_id,
-            name: name.trim().to_owned(),
-            provider: "colab-anonymous".to_owned(),
-            endpoint,
-        })
-    }
-
-    pub fn add_runtime(
-        &self,
-        name: &str,
-        provider: &str,
-        endpoint: &str,
-        token: &str,
-    ) -> Result<RuntimeProfile> {
-        validate_name(name, 80, "runtime")?;
-        if provider == "colab-anonymous" {
-            bail!("anonymous Colab profiles must be registered without a token");
+        if !matches!(transport, "websocket" | "ssh") {
+            bail!("transport must be websocket or ssh");
         }
-        validate_token(token)?;
-        validate_endpoint(provider, endpoint)?;
-        let profile_id = Uuid::now_v7();
-        let credential_ref = profile_id.to_string();
+        if !matches!(auth_mode, "bearer" | "none") {
+            bail!("agent authentication must be bearer or none");
+        }
+        if transport == "ssh" && auth_mode != "bearer" {
+            bail!("SSH transport currently requires Bearer agent authentication");
+        }
+        if auth_mode == "none" && token.is_some() {
+            bail!("do not supply a token when agent authentication is disabled");
+        }
+        let endpoint = normalize_runtime_endpoint(transport, endpoint)?;
+        validate_endpoint(transport, auth_mode, &endpoint)?;
 
-        let entry = Entry::new(KEYRING_SERVICE, &credential_ref)
-            .context("could not initialize OS credential store")?;
-        entry
-            .set_password(token)
-            .context("could not store runtime token in the OS credential manager")?;
+        if auth_mode == "bearer" {
+            let value = token.context("a Bearer agent token is required")?;
+            validate_token(value)?;
+        }
+
+        let profile_id = Uuid::now_v7();
+        let profile_key = profile_id.to_string();
+        let credential_ref = if auth_mode == "bearer" {
+            profile_key.clone()
+        } else {
+            format!("anonymous:{profile_id}")
+        };
+        let legacy_provider = match (transport, auth_mode, preset) {
+            ("ssh", _, _) => "ssh",
+            ("websocket", "none", Some("colab")) => "colab-anonymous",
+            (_, "none", _) => "generic",
+            (_, _, Some("colab")) => "colab",
+            _ => "generic",
+        };
+
+        let keyring_entry = if auth_mode == "bearer" {
+            let entry = Entry::new(KEYRING_SERVICE, &profile_key)
+                .context("could not initialize OS credential store")?;
+            entry
+                .set_password(token.expect("Bearer token validated above"))
+                .context("could not store runtime token in the OS credential manager")?;
+            Some(entry)
+        } else {
+            None
+        };
 
         let result = self.connect()?.execute(
-            "INSERT INTO runtime_profiles(profile_id,name,provider,endpoint,credential_ref,created_at_unix_ms)
-             VALUES(?1,?2,?3,?4,?5,?6)",
+            "INSERT INTO runtime_profiles(
+                 profile_id,name,provider,endpoint,credential_ref,created_at_unix_ms,
+                 transport,auth_mode,preset
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![
-                profile_id.to_string(),
+                profile_key,
                 name.trim(),
-                provider,
+                legacy_provider,
                 endpoint,
                 credential_ref,
-                now_ms() as i64
+                now_ms() as i64,
+                transport,
+                auth_mode,
+                preset,
             ],
         );
 
         if let Err(error) = result {
-            let _ = entry.delete_credential();
+            if let Some(entry) = keyring_entry {
+                let _ = entry.delete_credential();
+            }
             if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
                 bail!("a runtime with that name already exists");
             }
@@ -228,34 +265,43 @@ impl Registry {
         Ok(RuntimeProfile {
             profile_id,
             name: name.trim().to_owned(),
-            provider: provider.to_owned(),
-            endpoint: endpoint.to_owned(),
+            transport: transport.to_owned(),
+            auth_mode: auth_mode.to_owned(),
+            preset: preset.map(str::to_owned),
+            endpoint,
+            credential_ref,
         })
     }
 
     pub fn list_runtimes(&self) -> Result<Vec<RuntimeProfile>> {
         let connection = self.connect()?;
         let mut statement = connection.prepare(
-            "SELECT profile_id,name,provider,endpoint FROM runtime_profiles ORDER BY name COLLATE NOCASE",
+            "SELECT profile_id,name,transport,auth_mode,preset,endpoint,credential_ref
+             FROM runtime_profiles ORDER BY name COLLATE NOCASE",
         )?;
         let rows = statement.query_map([], |row| {
-            let id: String = row.get(0)?;
             Ok((
-                id,
+                row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
             ))
         })?;
         let mut result = Vec::new();
         for row in rows {
-            let (id, name, provider, endpoint) = row?;
+            let (id, name, transport, auth_mode, preset, endpoint, credential_ref) = row?;
             result.push(RuntimeProfile {
                 profile_id: Uuid::parse_str(&id)
                     .context("invalid runtime profile ID in database")?,
                 name,
-                provider,
+                transport,
+                auth_mode,
+                preset,
                 endpoint,
+                credential_ref,
             });
         }
         Ok(result)
@@ -273,6 +319,67 @@ impl Registry {
             .into_iter()
             .find(|runtime| runtime.profile_id == id)
             .ok_or_else(|| anyhow!("runtime profile not found: {id}"))
+    }
+
+    pub fn set_default_runtime(&self, name: &str) -> Result<()> {
+        let runtime = self.runtime_by_name(name)?;
+        self.connect()?.execute(
+            "INSERT INTO app_settings(setting_key,setting_value)
+             VALUES('default_runtime_profile_id',?1)
+             ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value",
+            params![runtime.profile_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_default_runtime(&self) -> Result<()> {
+        self.connect()?.execute(
+            "DELETE FROM app_settings WHERE setting_key='default_runtime_profile_id'",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn default_runtime(&self) -> Result<Option<RuntimeProfile>> {
+        let connection = self.connect()?;
+        let id: Option<String> = connection
+            .query_row(
+                "SELECT setting_value FROM app_settings
+                 WHERE setting_key='default_runtime_profile_id'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match id {
+            Some(value) => {
+                let id = Uuid::parse_str(&value).context("invalid default runtime profile ID")?;
+                match self.runtime_by_id(id) {
+                    Ok(profile) => Ok(Some(profile)),
+                    Err(_) => {
+                        self.clear_default_runtime()?;
+                        Ok(None)
+                    }
+                }
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn resolve_runtime_name(&self, explicit: Option<&str>) -> Result<String> {
+        if let Some(name) = explicit {
+            return Ok(self.runtime_by_name(name)?.name);
+        }
+        if let Some(default) = self.default_runtime()? {
+            return Ok(default.name);
+        }
+        let profiles = self.list_runtimes()?;
+        match profiles.as_slice() {
+            [only] => Ok(only.name.clone()),
+            [] => bail!("no runtime profiles exist; add one with 'rterm runtime add'"),
+            _ => bail!(
+                "more than one runtime exists; pass --runtime NAME or set a default with 'rterm runtime default NAME'"
+            ),
+        }
     }
 
     pub fn save_runtime_instance(
@@ -352,10 +459,10 @@ impl Registry {
     }
 
     pub fn runtime_token(&self, runtime: &RuntimeProfile) -> Result<String> {
-        if runtime.provider == "colab-anonymous" {
-            bail!("anonymous Colab profiles do not have an agent token");
+        if runtime.auth_mode != "bearer" {
+            bail!("this runtime profile does not use Bearer agent authentication");
         }
-        let entry = Entry::new(KEYRING_SERVICE, &runtime.profile_id.to_string())
+        let entry = Entry::new(KEYRING_SERVICE, &runtime.credential_ref)
             .context("could not open OS credential store entry")?;
         entry
             .get_password()
@@ -368,9 +475,15 @@ impl Registry {
             "DELETE FROM runtime_profiles WHERE profile_id=?1",
             params![runtime.profile_id.to_string()],
         )?;
-        if runtime.provider != "colab-anonymous" {
-            let entry = Entry::new(KEYRING_SERVICE, &runtime.profile_id.to_string())?;
+        if runtime.auth_mode == "bearer" {
+            let entry = Entry::new(KEYRING_SERVICE, &runtime.credential_ref)?;
             let _ = entry.delete_credential();
+        }
+        if self
+            .default_runtime()?
+            .is_some_and(|profile| profile.profile_id == runtime.profile_id)
+        {
+            self.clear_default_runtime()?;
         }
         Ok(())
     }
@@ -508,6 +621,20 @@ impl Registry {
         Ok((self.runtime_by_id(runtime_id)?, record))
     }
 
+    pub fn find_terminal_by_name(&self, name: &str) -> Result<(RuntimeProfile, TerminalRecord)> {
+        let terminal_id: Option<String> = self
+            .connect()?
+            .query_row(
+                "SELECT terminal_id FROM terminals WHERE name=?1 COLLATE NOCASE",
+                params![name.trim()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let terminal_id = terminal_id.ok_or_else(|| anyhow!("terminal not found: {name}"))?;
+        let id = Uuid::parse_str(&terminal_id).context("invalid terminal ID in registry")?;
+        self.find_terminal(id)
+    }
+
     pub fn list_terminal_records(
         &self,
         runtime_filter: Option<Uuid>,
@@ -592,81 +719,81 @@ fn validate_token(token: &str) -> Result<()> {
     Ok(())
 }
 
-fn normalize_colab_endpoint(endpoint: &str) -> Result<String> {
-    let mut url = url::Url::parse(endpoint).context("invalid Colab Quick Tunnel URL")?;
+fn normalize_runtime_endpoint(transport: &str, endpoint: &str) -> Result<String> {
+    if transport == "ssh" {
+        crate::ssh::SshEndpoint::parse(endpoint)?;
+        return Ok(endpoint.to_owned());
+    }
+    if transport != "websocket" {
+        bail!("unsupported transport: {transport}");
+    }
+
+    let mut url = url::Url::parse(endpoint).context("invalid WebSocket runtime endpoint")?;
     if !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        bail!("Colab URL must not contain userinfo, query parameters or fragments");
+        bail!("runtime endpoint URLs must not contain userinfo, query parameters or fragments");
     }
+
     match url.scheme() {
         "https" => {
             if !matches!(url.path(), "" | "/") {
-                bail!("Colab Quick Tunnel URL must be an origin without a path");
+                bail!("HTTPS runtime input must be an origin without a path");
             }
             url.set_scheme("wss")
                 .map_err(|()| anyhow!("could not normalize HTTPS endpoint to WSS"))?;
         }
         "wss" => {
             if !matches!(url.path(), "" | "/" | "/ws") {
-                bail!("Colab WebSocket endpoint path must be /ws");
+                bail!("WebSocket agent endpoint path must be /ws");
             }
         }
-        _ => bail!("Colab endpoint must use an HTTPS Quick Tunnel URL or WSS"),
+        "ws" => {
+            let host = url.host_str().unwrap_or_default();
+            let loopback = match host {
+                "localhost" => true,
+                _ => host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .map(|ip| ip.is_loopback())
+                    .unwrap_or(false),
+            };
+            if !loopback {
+                bail!("plain ws:// is allowed only for loopback; use https:// or wss:// remotely");
+            }
+            if !matches!(url.path(), "" | "/" | "/ws") {
+                bail!("WebSocket agent endpoint path must be /ws");
+            }
+        }
+        _ => bail!("WebSocket transport requires https://, wss://, or loopback ws://"),
     }
     url.set_path("/ws");
     Ok(url.to_string())
 }
 
-fn validate_endpoint(provider: &str, endpoint: &str) -> Result<()> {
-    match provider {
-        "ssh" => crate::ssh::SshEndpoint::parse(endpoint).map(|_| ()),
-        "colab-anonymous" => {
-            let normalized = normalize_colab_endpoint(endpoint)?;
+fn validate_endpoint(transport: &str, auth_mode: &str, endpoint: &str) -> Result<()> {
+    if !matches!(auth_mode, "bearer" | "none") {
+        bail!("unsupported agent authentication mode: {auth_mode}");
+    }
+    match transport {
+        "ssh" => {
+            if auth_mode != "bearer" {
+                bail!("SSH transport requires Bearer agent authentication");
+            }
+            crate::ssh::SshEndpoint::parse(endpoint).map(|_| ())
+        }
+        "websocket" => {
+            let normalized = normalize_runtime_endpoint("websocket", endpoint)?;
             if normalized == endpoint {
                 Ok(())
             } else {
-                bail!("anonymous Colab endpoint must be normalized to WSS /ws")
+                bail!("WebSocket endpoint must be normalized to /ws")
             }
         }
-        "generic" | "colab" => {
-            let url = url::Url::parse(endpoint).context("invalid runtime endpoint URL")?;
-            if !url.username().is_empty()
-                || url.password().is_some()
-                || url.query().is_some()
-                || url.fragment().is_some()
-            {
-                bail!(
-                    "endpoint URLs must contain routing information only; credentials belong in the OS credential store"
-                );
-            }
-            match url.scheme() {
-                "wss" => Ok(()),
-                "ws" => {
-                    let host = url.host_str().unwrap_or_default();
-                    let host_is_loopback = match host {
-                        "localhost" => true,
-                        _ => host
-                            .trim_start_matches('[')
-                            .trim_end_matches(']')
-                            .parse::<std::net::IpAddr>()
-                            .map(|ip| ip.is_loopback())
-                            .unwrap_or(false),
-                    };
-                    if host_is_loopback {
-                        Ok(())
-                    } else {
-                        bail!(
-                            "plain ws:// is allowed only for loopback endpoints; use wss:// remotely"
-                        );
-                    }
-                }
-                _ => bail!("runtime endpoint must use ws:// (loopback only) or wss://"),
-            }
-        }
-        _ => bail!("unsupported runtime provider: {provider}"),
+        _ => bail!("unsupported runtime transport: {transport}"),
     }
 }
 
@@ -696,8 +823,11 @@ mod tests {
         let profile = RuntimeProfile {
             profile_id,
             name: name.to_owned(),
-            provider: "generic".to_owned(),
+            transport: "websocket".to_owned(),
+            auth_mode: "bearer".to_owned(),
+            preset: None,
             endpoint: "ws://127.0.0.1:17447/ws".to_owned(),
+            credential_ref: profile_id.to_string(),
         };
         registry
             .connect()
@@ -750,25 +880,39 @@ mod tests {
 
     #[test]
     fn rejects_unsafe_or_credential_bearing_endpoints() {
-        assert!(validate_endpoint("generic", "ws://example.com:7447/ws").is_err());
-        assert!(validate_endpoint("generic", "ws://127.0.0.1:7447/ws").is_ok());
-        assert!(validate_endpoint("colab", "wss://example.com/ws").is_ok());
-        assert!(validate_endpoint("generic", "wss://user:secret@example.com/ws").is_err());
-        assert!(validate_endpoint("generic", "wss://example.com/ws?token=secret").is_err());
-        assert!(validate_endpoint("generic", "wss://example.com/ws#secret").is_err());
-        assert!(validate_endpoint("ssh", "ssh://build@linux.example:2222/7447").is_ok());
-        assert!(validate_endpoint("ssh", "ws://127.0.0.1:7447/ws").is_err());
-        assert!(validate_endpoint("generic", "ssh://linux.example/7447").is_err());
-        assert!(validate_endpoint("unknown", "wss://example.com/ws").is_err());
+        assert!(validate_endpoint("websocket", "bearer", "ws://example.com:7447/ws").is_err());
+        assert!(validate_endpoint("websocket", "bearer", "ws://127.0.0.1:7447/ws").is_ok());
+        assert!(validate_endpoint("websocket", "bearer", "wss://example.com/ws").is_ok());
+        assert!(
+            validate_endpoint("websocket", "bearer", "wss://user:secret@example.com/ws").is_err()
+        );
+        assert!(
+            validate_endpoint("websocket", "bearer", "wss://example.com/ws?token=secret").is_err()
+        );
+        assert!(validate_endpoint("websocket", "bearer", "wss://example.com/ws#secret").is_err());
+        assert!(validate_endpoint("ssh", "bearer", "ssh://build@linux.example:2222/7447").is_ok());
+        assert!(validate_endpoint("ssh", "none", "ssh://build@linux.example/7447").is_err());
+        assert!(validate_endpoint("ssh", "bearer", "ws://127.0.0.1:7447/ws").is_err());
+        assert!(validate_endpoint("websocket", "bearer", "ssh://linux.example/7447").is_err());
+        assert!(validate_endpoint("unknown", "bearer", "wss://example.com/ws").is_err());
     }
 
     #[test]
     fn anonymous_colab_profile_normalizes_quick_tunnel_without_keyring_credentials() {
         let (registry, path) = temporary_registry();
         let profile = registry
-            .add_anonymous_colab_runtime("public-colab", "https://example.trycloudflare.com/")
+            .add_runtime_profile(
+                "public-colab",
+                "websocket",
+                "none",
+                Some("colab"),
+                "https://example.trycloudflare.com/",
+                None,
+            )
             .expect("register anonymous Colab endpoint");
-        assert_eq!(profile.provider, "colab-anonymous");
+        assert_eq!(profile.transport, "websocket");
+        assert_eq!(profile.auth_mode, "none");
+        assert_eq!(profile.preset.as_deref(), Some("colab"));
         assert_eq!(profile.endpoint, "wss://example.trycloudflare.com/ws");
         assert!(registry.runtime_token(&profile).is_err());
 
@@ -792,11 +936,11 @@ mod tests {
     #[test]
     fn anonymous_colab_endpoint_rejects_unsafe_urls_and_paths() {
         assert_eq!(
-            normalize_colab_endpoint("https://example.trycloudflare.com").unwrap(),
+            normalize_runtime_endpoint("websocket", "https://example.trycloudflare.com").unwrap(),
             "wss://example.trycloudflare.com/ws"
         );
         assert_eq!(
-            normalize_colab_endpoint("wss://example.trycloudflare.com/ws").unwrap(),
+            normalize_runtime_endpoint("websocket", "wss://example.trycloudflare.com/ws").unwrap(),
             "wss://example.trycloudflare.com/ws"
         );
         for endpoint in [
@@ -809,7 +953,7 @@ mod tests {
             "wss://example.trycloudflare.com/other",
         ] {
             assert!(
-                normalize_colab_endpoint(endpoint).is_err(),
+                normalize_runtime_endpoint("websocket", endpoint).is_err(),
                 "accepted {endpoint}"
             );
         }
@@ -883,9 +1027,250 @@ mod tests {
                 row.get(0)
             })
             .expect("count migrated runtime instances");
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
         assert_eq!(instances, 1);
+        let migrated: (String, String, Option<String>, String) = connection
+            .query_row(
+                "SELECT transport,auth_mode,preset,credential_ref FROM runtime_profiles WHERE profile_id=?1",
+                params![profile_id.to_string()],
+                |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+            )
+            .expect("read migrated connection model");
+        assert_eq!(
+            migrated,
+            (
+                "websocket".to_owned(),
+                "bearer".to_owned(),
+                None,
+                profile_id.to_string()
+            )
+        );
         drop(connection);
+        drop(registry);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite3-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite3-shm"));
+    }
+
+    #[test]
+    fn schema_v1_profiles_migrate_without_changing_ids_endpoints_credentials_or_terminals() {
+        let path =
+            std::env::temp_dir().join(format!("rterm-v1-profiles-{}.sqlite3", Uuid::now_v7()));
+        let profiles = [
+            (
+                "generic",
+                "generic",
+                "wss://generic.example/ws",
+                "generic-credential",
+            ),
+            (
+                "ssh",
+                "ssh",
+                "ssh://builder@ssh.example:2222/7447",
+                "ssh-credential",
+            ),
+            (
+                "anon",
+                "colab-anonymous",
+                "wss://colab.example/ws",
+                "anonymous:anon",
+            ),
+            (
+                "legacy-colab",
+                "colab",
+                "wss://legacy.example/ws",
+                "legacy-colab-credential",
+            ),
+        ];
+        let mut ids = Vec::new();
+        let instance_id = Uuid::now_v7();
+        let terminal_id = Uuid::now_v7();
+
+        {
+            let connection = Connection::open(&path).expect("open schema v1 fixture");
+            connection.execute_batch(
+                "CREATE TABLE runtime_profiles (
+                     profile_id TEXT PRIMARY KEY NOT NULL,
+                     name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                     provider TEXT NOT NULL,
+                     endpoint TEXT NOT NULL,
+                     credential_ref TEXT NOT NULL,
+                     created_at_unix_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE runtime_instances (
+                     instance_id TEXT PRIMARY KEY NOT NULL,
+                     runtime_profile_id TEXT NOT NULL REFERENCES runtime_profiles(profile_id) ON DELETE CASCADE,
+                     agent_version TEXT NOT NULL,
+                     protocol_version INTEGER NOT NULL,
+                     hostname TEXT NOT NULL,
+                     os TEXT NOT NULL,
+                     architecture TEXT NOT NULL,
+                     capabilities_json TEXT NOT NULL,
+                     state TEXT NOT NULL,
+                     first_seen_at_unix_ms INTEGER NOT NULL,
+                     last_seen_at_unix_ms INTEGER NOT NULL,
+                     lost_at_unix_ms INTEGER
+                 );
+                 CREATE TABLE terminals (
+                     terminal_id TEXT PRIMARY KEY NOT NULL,
+                     runtime_profile_id TEXT NOT NULL REFERENCES runtime_profiles(profile_id) ON DELETE CASCADE,
+                     runtime_instance_id TEXT NOT NULL,
+                     name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                     status TEXT NOT NULL,
+                     shell TEXT NOT NULL,
+                     cwd TEXT NOT NULL,
+                     last_output_seq INTEGER NOT NULL DEFAULT 0,
+                     created_at_unix_ms INTEGER NOT NULL
+                 );
+                 CREATE INDEX idx_terminals_profile ON terminals(runtime_profile_id);
+                 CREATE INDEX idx_terminals_instance ON terminals(runtime_instance_id);
+                 CREATE INDEX idx_runtime_instances_profile ON runtime_instances(runtime_profile_id);
+                 PRAGMA user_version=1;"
+            ).expect("create schema v1 tables");
+
+            for (name, provider, endpoint, credential_ref) in profiles {
+                let id = Uuid::now_v7();
+                ids.push(id);
+                connection.execute(
+                    "INSERT INTO runtime_profiles(profile_id,name,provider,endpoint,credential_ref,created_at_unix_ms)
+                     VALUES(?1,?2,?3,?4,?5,10)",
+                    params![id.to_string(), name, provider, endpoint, credential_ref],
+                ).expect("insert legacy profile");
+            }
+
+            connection.execute(
+                "INSERT INTO runtime_instances(
+                     instance_id,runtime_profile_id,agent_version,protocol_version,hostname,os,architecture,
+                     capabilities_json,state,first_seen_at_unix_ms,last_seen_at_unix_ms,lost_at_unix_ms
+                 ) VALUES(?1,?2,'old-agent',1,'host','linux','x86_64','[\"pty\"]','ready',10,20,NULL)",
+                params![instance_id.to_string(), ids[0].to_string()],
+            ).expect("insert prior runtime instance");
+            connection.execute(
+                "INSERT INTO terminals(
+                     terminal_id,runtime_profile_id,runtime_instance_id,name,status,shell,cwd,last_output_seq,created_at_unix_ms
+                 ) VALUES(?1,?2,?3,'preserved-shell','detached','/bin/bash','/workspace',77,12)",
+                params![terminal_id.to_string(), ids[0].to_string(), instance_id.to_string()],
+            ).expect("insert prior terminal");
+        }
+
+        let registry = Registry { path: path.clone() };
+        registry.initialize().expect("migrate v1 profiles");
+        registry
+            .initialize()
+            .expect("second migration pass is idempotent");
+
+        let connection = registry.connect().expect("open migrated schema");
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+
+        let expected = [
+            (
+                "websocket",
+                "bearer",
+                None,
+                "wss://generic.example/ws",
+                "generic-credential",
+            ),
+            (
+                "ssh",
+                "bearer",
+                None,
+                "ssh://builder@ssh.example:2222/7447",
+                "ssh-credential",
+            ),
+            (
+                "websocket",
+                "none",
+                Some("colab"),
+                "wss://colab.example/ws",
+                "anonymous:anon",
+            ),
+            (
+                "websocket",
+                "bearer",
+                Some("colab"),
+                "wss://legacy.example/ws",
+                "legacy-colab-credential",
+            ),
+        ];
+        for (index, id) in ids.iter().enumerate() {
+            let actual: (String, String, Option<String>, String, String, String) = connection
+                .query_row(
+                    "SELECT transport,auth_mode,preset,endpoint,credential_ref,provider
+                 FROM runtime_profiles WHERE profile_id=?1",
+                    params![id.to_string()],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    },
+                )
+                .expect("read migrated profile");
+            assert_eq!(
+                actual,
+                (
+                    expected[index].0.to_owned(),
+                    expected[index].1.to_owned(),
+                    expected[index].2.map(str::to_owned),
+                    expected[index].3.to_owned(),
+                    expected[index].4.to_owned(),
+                    profiles[index].1.to_owned(),
+                )
+            );
+        }
+
+        let preserved: (String, String, String, i64) = connection
+            .query_row(
+                "SELECT terminal_id,runtime_profile_id,runtime_instance_id,last_output_seq
+             FROM terminals WHERE name='preserved-shell'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("read existing terminal");
+        assert_eq!(
+            preserved,
+            (
+                terminal_id.to_string(),
+                ids[0].to_string(),
+                instance_id.to_string(),
+                77
+            )
+        );
+        drop(connection);
+        drop(registry);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite3-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite3-shm"));
+    }
+
+    #[test]
+    fn default_runtime_setting_persists_and_is_removed_with_profile() {
+        let (registry, path) = temporary_registry();
+        let profile = registry
+            .add_runtime_profile(
+                "default-test",
+                "websocket",
+                "none",
+                None,
+                "https://example.trycloudflare.com",
+                None,
+            )
+            .unwrap();
+        assert!(registry.default_runtime().unwrap().is_none());
+        registry.set_default_runtime("default-test").unwrap();
+        assert_eq!(
+            registry.default_runtime().unwrap().unwrap().profile_id,
+            profile.profile_id
+        );
+        registry.remove_runtime("default-test").unwrap();
+        assert!(registry.default_runtime().unwrap().is_none());
         drop(registry);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite3-wal"));
