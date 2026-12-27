@@ -14,7 +14,7 @@ Rterm is a Rust-native Windows control application and Linux PTY agent. It is a 
 - Runtime credentials are stored through the operating-system credential manager.
 - The versioned JSON-over-WebSocket protocol accepts exact TerminalIds and can be used by other programs without requiring MCP or a specific agent framework.
 
-The original Python client, installer and notebook remain alongside this rust workspace for rollback.
+The legacy Python client, installer and notebook are maintained separately; they are not included in this native Rust repository.
 
 ## Build
 
@@ -33,8 +33,7 @@ Windows executables:
 
 Build the Linux agent on a Linux host or in WSL against the same source tree:
 
-    cd /mnt/c/Users/sfesg/Desktop/ColabLinuxTerminal/rust
-    cargo build --release -p rterm-runtime --bin rterm-agent
+    cargo build --locked --release -p rterm-runtime --bin rterm-agent
 
 ## Start a Linux agent
 
