@@ -233,17 +233,6 @@ impl Registry {
                 "ALTER TABLE runtime_profiles ADD COLUMN ttl_ms INTEGER;
                  ALTER TABLE runtime_profiles ADD COLUMN expires_at_unix_ms INTEGER;",
             )?;
-            // Colab preset profiles were inherently tied to disposable notebook
-            // sessions. Give those legacy profiles a fresh one-time lease; other
-            // legacy generic/SSH profiles remain persistent to avoid surprises.
-            let migration_now = now_ms() as i64;
-            let legacy_ttl = 12_i64 * 60 * 60 * 1000;
-            transaction.execute(
-                "UPDATE runtime_profiles
-                 SET ttl_ms=?1, expires_at_unix_ms=?2
-                 WHERE preset='colab' OR provider IN ('colab','colab-anonymous')",
-                params![legacy_ttl, migration_now + legacy_ttl],
-            )?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             transaction.commit()?;
             version = SCHEMA_VERSION;
@@ -253,34 +242,6 @@ impl Registry {
             bail!("registry migration did not reach schema version {SCHEMA_VERSION}");
         }
 
-        // One-time compatibility pass for databases already opened by an early
-        // v3 build: legacy Colab profiles are temporary, not permanent providers.
-        let transaction = connection.transaction()?;
-        let migrated: Option<String> = transaction
-            .query_row(
-                "SELECT setting_value FROM app_settings
-                 WHERE setting_key='legacy_colab_profile_ttl_migrated'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if migrated.is_none() {
-            let now = now_ms() as i64;
-            let ttl = 12_i64 * 60 * 60 * 1000;
-            transaction.execute(
-                "UPDATE runtime_profiles
-                 SET ttl_ms=?1,expires_at_unix_ms=?2
-                 WHERE ttl_ms IS NULL
-                   AND (preset='colab' OR provider IN ('colab','colab-anonymous'))",
-                params![ttl, now + ttl],
-            )?;
-            transaction.execute(
-                "INSERT INTO app_settings(setting_key,setting_value)
-                 VALUES('legacy_colab_profile_ttl_migrated',?1)",
-                params![now.to_string()],
-            )?;
-        }
-        transaction.commit()?;
         Ok(())
     }
 
@@ -1387,7 +1348,7 @@ mod tests {
                 "INSERT INTO runtime_profiles(
                     profile_id,name,provider,endpoint,credential_ref,created_at_unix_ms,
                     transport,auth_mode,preset
-                 ) VALUES(?1,'legacy-temp','colab-anonymous','wss://temp.example/ws','anonymous-ref',1,
+                 ) VALUES(?1,'legacy-notebook','colab-anonymous','wss://temp.example/ws','anonymous-ref',1,
                           'websocket','none','colab')",
                 params![Uuid::now_v7().to_string()],
             ).expect("insert schema v2 temporary profile");
@@ -1422,7 +1383,7 @@ mod tests {
             .unwrap();
         let (temp_ttl, temp_expiry): (Option<i64>, Option<i64>) = connection
             .query_row(
-                "SELECT ttl_ms,expires_at_unix_ms FROM runtime_profiles WHERE name='legacy-temp'",
+                "SELECT ttl_ms,expires_at_unix_ms FROM runtime_profiles WHERE name='legacy-notebook'",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -1432,15 +1393,15 @@ mod tests {
         assert_eq!(name, "legacy");
         assert_eq!(endpoint, "wss://legacy.example/ws");
         assert_eq!(credential, "credential-ref");
-        assert_eq!(temp_ttl, Some(12 * 60 * 60 * 1000));
-        assert!(temp_expiry.is_some());
+        assert_eq!(temp_ttl, None);
+        assert_eq!(temp_expiry, None);
         drop(connection);
         drop(registry);
         let _ = std::fs::remove_file(path);
     }
 
     #[test]
-    fn existing_v3_colab_profiles_receive_one_temporary_lease_only_once() {
+    fn existing_v3_profiles_remain_persistent() {
         let path = std::env::temp_dir().join(format!("rterm-schema-v3-{}.sqlite3", Uuid::now_v7()));
         let profile_id = Uuid::now_v7().to_string();
         {
@@ -1470,47 +1431,41 @@ mod tests {
             connection
                 .execute(
                     "INSERT INTO runtime_profiles(
-                    profile_id,name,provider,endpoint,credential_ref,created_at_unix_ms,
-                    transport,auth_mode,preset,ttl_ms,expires_at_unix_ms
-                 ) VALUES(?1,'legacy-colab','colab-anonymous','wss://legacy.example/ws',
+                     profile_id,name,provider,endpoint,credential_ref,created_at_unix_ms,
+                     transport,auth_mode,preset,ttl_ms,expires_at_unix_ms
+                 ) VALUES(?1,'legacy-notebook','colab-anonymous','wss://legacy.example/ws',
                           'anonymous-ref',1,'websocket','none','colab',NULL,NULL)",
                     params![profile_id],
                 )
-                .expect("insert legacy Colab profile");
+                .expect("insert legacy notebook profile");
         }
         let registry = Registry { path: path.clone() };
         registry
             .initialize()
-            .expect("apply one-time compatibility pass");
-        let expiry: i64 = registry
+            .expect("initialize existing schema v3");
+        let (ttl, expiry): (Option<i64>, Option<i64>) = registry
             .connect()
             .unwrap()
             .query_row(
-                "SELECT expires_at_unix_ms FROM runtime_profiles WHERE name='legacy-colab'",
+                "SELECT ttl_ms,expires_at_unix_ms FROM runtime_profiles WHERE name='legacy-notebook'",
                 [],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert!(expiry > now_ms() as i64);
-        registry
-            .connect()
-            .unwrap()
-            .execute(
-                "UPDATE runtime_profiles SET expires_at_unix_ms=1 WHERE name='legacy-colab'",
-                [],
-            )
-            .unwrap();
+        assert_eq!(ttl, None);
+        assert_eq!(expiry, None);
         registry.initialize().expect("repeat initialization");
-        let unchanged: i64 = registry
+        let (ttl, expiry): (Option<i64>, Option<i64>) = registry
             .connect()
             .unwrap()
             .query_row(
-                "SELECT expires_at_unix_ms FROM runtime_profiles WHERE name='legacy-colab'",
+                "SELECT ttl_ms,expires_at_unix_ms FROM runtime_profiles WHERE name='legacy-notebook'",
                 [],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!(unchanged, 1);
+        assert_eq!(ttl, None);
+        assert_eq!(expiry, None);
         drop(registry);
         let _ = std::fs::remove_file(path);
     }

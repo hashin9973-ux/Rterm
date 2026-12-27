@@ -10,7 +10,7 @@
 
 ## Compatibility
 
-- Existing schema v1/v2 profiles, IDs, endpoints, credentials and terminal records are preserved. Existing generic/SSH profiles remain persistent; legacy notebook-tunnel profiles receive a one-time 12-hour lease.
+- Existing schema v1/v2 profiles, IDs, endpoints, credentials and terminal records are preserved. All existing profiles remain persistent. New profiles default to a renewable 12-hour lease; --persistent opts out.
 - The v0.1.0 and v0.2.0 release tags remain unchanged.
 
 ## Security
