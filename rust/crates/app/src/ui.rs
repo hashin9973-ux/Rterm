@@ -3,16 +3,9 @@ use crate::{
     registry::{Registry, RuntimeProfileInput, format_runtime_lifetime},
 };
 use anyhow::{Context, Result, bail};
-use crossterm::{
-    cursor,
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
-    execute,
-    terminal::{self, Clear, ClearType},
-};
 use std::{
     io::{self, Write},
     path::Path,
-    time::Duration,
 };
 
 pub fn is_interactive() -> bool {
@@ -57,139 +50,49 @@ fn parse_menu_choice(value: &str, max: usize) -> MenuChoice {
     }
 }
 
-struct MenuTerminalGuard;
-
-impl MenuTerminalGuard {
-    fn enter() -> Result<Self> {
-        terminal::enable_raw_mode().context("could not enable interactive keyboard mode")?;
-        if let Err(error) = execute!(io::stdout(), cursor::Hide) {
-            let _ = terminal::disable_raw_mode();
-            return Err(error).context("could not initialize the menu display");
-        }
-        Ok(Self)
-    }
-}
-
-impl Drop for MenuTerminalGuard {
-    fn drop(&mut self) {
-        // Restore the terminal even when input handling returns an error.
-        let _ = execute!(io::stdout(), cursor::Show);
-        let _ = terminal::disable_raw_mode();
-        let _ = writeln!(io::stdout());
-    }
-}
-
-fn move_selection(current: usize, direction: i8, max: usize) -> usize {
-    if max == 0 {
-        return 0;
-    }
-    match direction {
-        -1 if current <= 1 => max,
-        -1 => current - 1,
-        1 if current >= max => 1,
-        1 => current + 1,
-        _ => current.clamp(1, max),
-    }
-}
-
 fn read_choice<T: AsRef<str>>(prompt: &str, options: &[T]) -> Result<Option<usize>> {
-    let max = options.len();
-    if max == 0 {
+    if options.is_empty() {
         return Ok(None);
     }
-
-    let _terminal = MenuTerminalGuard::enter()?;
-    let mut selected = 1;
-    let mut stdout = io::stdout().lock();
-
     loop {
-        execute!(
-            stdout,
-            cursor::MoveToColumn(0),
-            Clear(ClearType::CurrentLine)
+        let value = prompt_line(
+            &format!("{prompt} (1-{}, 0=back, q=back)", options.len()),
+            None,
         )?;
-        write!(
-            stdout,
-            "{prompt}: {}  [{selected}/{max}]  Ã¢â€ â€˜/Ã¢â€ â€œ move Ã‚Â· Enter select Ã‚Â· 1-9 shortcut Ã‚Â· Esc back Ã‚Â· ? help",
-            options[selected - 1].as_ref()
-        )?;
-        stdout.flush()?;
-
-        if !event::poll(Duration::from_millis(250))? {
-            continue;
-        }
-        let Event::Key(key) = event::read()? else {
-            continue;
-        };
-        if key.kind != KeyEventKind::Press {
-            continue;
-        }
-
-        match key.code {
-            KeyCode::Up => selected = move_selection(selected, -1, max),
-            KeyCode::Down => selected = move_selection(selected, 1, max),
-            KeyCode::Enter => return Ok(Some(selected)),
-            KeyCode::Esc | KeyCode::Backspace => return Ok(None),
-            KeyCode::Char('?') => {
-                writeln!(
-                    stdout,
-                    "\r\nKeyboard: Ã¢â€ â€˜/Ã¢â€ â€œ move, Enter select, 1-9 choose directly, Esc/0 go back, q back, Ctrl+C cancel."
-                )?;
+        match parse_menu_choice(&value, options.len()) {
+            MenuChoice::Select(choice) => return Ok(Some(choice)),
+            MenuChoice::Back => return Ok(None),
+            MenuChoice::Invalid => {
+                println!(
+                    "Enter a number from 1 to {}, or 0 to go back.",
+                    options.len()
+                );
             }
-            KeyCode::Char('q' | 'Q') => return Ok(None),
-            KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                bail!("menu cancelled");
-            }
-            KeyCode::Char(digit @ '0'..='9') => match parse_menu_choice(&digit.to_string(), max) {
-                MenuChoice::Select(choice) => return Ok(Some(choice)),
-                MenuChoice::Back => return Ok(None),
-                MenuChoice::Invalid => {}
-            },
-            _ => {}
         }
     }
 }
 
 fn heading(title: &str) {
     println!();
-    println!("RTERM  /  {title}");
-    println!(
-        "{}",
-        "Ã¢â€â‚¬".repeat(title.len().saturating_add(9).min(72))
-    );
+    println!("RTERM / {title}");
+    println!("{}", "-".repeat(title.len().saturating_add(9).min(72)));
 }
 
 pub async fn run_home(registry: &Registry) -> Result<()> {
     loop {
         heading("Home");
-        println!("Saved terminals (alphabetical; status is last known)");
-        let records = registry.list_terminal_records(None)?;
-        for record in records.iter().take(4) {
-            let runtime = registry.runtime_by_id(record.runtime_profile_id)?;
-            println!(
-                "  {:<16} {:<16} {:<12} {}",
-                record.name, runtime.name, record.status, record.cwd
-            );
-        }
-        if records.is_empty() {
-            println!("  No saved terminals yet. Add a runtime and open your first terminal.");
-        }
-        println!();
-        println!("  1. Open a terminal");
+        println!("  1. Open a remote shell");
         println!("  2. Runtimes");
-        println!("  3. Terminals");
-        println!("  4. Files and transfers");
-        println!("  5. Diagnostics");
-        println!("  6. Settings");
-        println!("  7. Help and commands");
+        println!("  3. Files and transfers");
+        println!("  4. Diagnostics");
+        println!("  5. Settings");
+        println!("  6. Help and commands");
         println!("  0. Quit");
-        println!("  Ã¢â€ â€˜/Ã¢â€ â€œ Navigate   Enter Select   Esc Back   ? Help   Q Quit");
         match read_choice(
             "Select",
             &[
-                "Open a terminal",
+                "Open a remote shell",
                 "Runtimes",
-                "Terminals",
                 "Files and transfers",
                 "Diagnostics",
                 "Settings",
@@ -198,12 +101,10 @@ pub async fn run_home(registry: &Registry) -> Result<()> {
         )? {
             Some(1) => open_terminal_flow(registry).await?,
             Some(2) => runtimes_menu(registry).await?,
-            Some(3) => terminals_menu(registry).await?,
-            Some(4) => files_menu(registry).await?,
-            Some(5) => diagnostics_menu(registry).await?,
-            Some(6) => settings_menu(registry)?,
-            Some(7) => help_menu()?,
-            Some(usize::MAX) => {}
+            Some(3) => files_menu(registry).await?,
+            Some(4) => diagnostics_menu(registry).await?,
+            Some(5) => settings_menu(registry)?,
+            Some(6) => help_menu()?,
             Some(_) | None => break,
         }
     }
@@ -213,7 +114,7 @@ pub async fn run_home(registry: &Registry) -> Result<()> {
 pub async fn run_section(registry: &Registry, section: &str) -> Result<()> {
     match section {
         "runtime" => runtimes_menu(registry).await,
-        "terminal" => terminals_menu(registry).await,
+        "terminal" => open_terminal_flow(registry).await,
         "file" => files_menu(registry).await,
         "settings" => settings_menu(registry),
         "help" => help_menu(),
@@ -414,199 +315,34 @@ fn remove_runtime_flow(registry: &Registry) -> Result<()> {
 
 pub fn choose_runtime(registry: &Registry) -> Result<Option<String>> {
     let profiles = registry.list_runtimes()?;
-    if profiles.is_empty() {
-        println!("No runtime profiles. Choose Runtimes > Add a runtime first.");
-        return Ok(None);
+    if let Some(default) = registry.default_runtime()? {
+        return Ok(Some(default.name));
     }
-    let default = registry.default_runtime()?;
-    println!("Choose a runtime:");
-    for (i, profile) in profiles.iter().enumerate() {
-        println!(
-            "  {}. {}{}",
-            i + 1,
-            profile.name,
-            if default
-                .as_ref()
-                .is_some_and(|item| item.profile_id == profile.profile_id)
-            {
-                " [default]"
-            } else {
-                ""
+    match profiles.as_slice() {
+        [] => {
+            println!("No runtimes are configured. Choose Runtimes > Add a runtime first.");
+            Ok(None)
+        }
+        [only] => Ok(Some(only.name.clone())),
+        _ => {
+            println!("Choose a runtime:");
+            let labels: Vec<String> = profiles
+                .iter()
+                .map(|profile| profile.name.clone())
+                .collect();
+            match read_choice("Runtime", &labels)? {
+                Some(index) => Ok(Some(profiles[index - 1].name.clone())),
+                None => Ok(None),
             }
-        );
-    }
-    let labels: Vec<String> = profiles
-        .iter()
-        .map(|profile| {
-            format!(
-                "{}{}",
-                profile.name,
-                if default
-                    .as_ref()
-                    .is_some_and(|item| item.profile_id == profile.profile_id)
-                {
-                    " [default]"
-                } else {
-                    ""
-                }
-            )
-        })
-        .collect();
-    match read_choice("Runtime", &labels)? {
-        Some(index) => Ok(Some(profiles[index - 1].name.clone())),
-        None => Ok(None),
+        }
     }
 }
 
 async fn open_terminal_flow(registry: &Registry) -> Result<()> {
-    heading("Open a terminal");
     let Some(runtime_name) = choose_runtime(registry)? else {
         return Ok(());
     };
-    let terminals = match client::list_terminals(registry, Some(&runtime_name)).await {
-        Ok(items) => items,
-        Err(error) => {
-            println!("Could not list terminals on {runtime_name}: {error:#}");
-            return Ok(());
-        }
-    };
-    println!("Choose a terminal or create a new one:");
-    let mut labels = vec!["Create a new terminal".to_owned()];
-    labels.extend(terminals.iter().map(|(_, terminal)| {
-        format!(
-            "{}  [{:?}]  {}",
-            terminal.name, terminal.status, terminal.cwd
-        )
-    }));
-    match read_choice("Terminal", &labels)? {
-        Some(1) => create_and_attach(registry, &runtime_name).await?,
-        Some(index) => {
-            if let Some((_, terminal)) = terminals.get(index - 2) {
-                client::attach_terminal(registry, terminal.terminal_id).await?;
-            }
-        }
-        None => {}
-    }
-    Ok(())
-}
-
-async fn create_and_attach(registry: &Registry, runtime_name: &str) -> Result<()> {
-    let name = prompt_line("Terminal name", Some("main"))?;
-    let shell = prompt_line("Shell", Some("/bin/bash"))?;
-    let cwd = prompt_line(
-        "Working directory (leave blank for the runtime default)",
-        None,
-    )?;
-    let terminal = client::create_terminal(
-        registry,
-        runtime_name,
-        &name,
-        Some(shell),
-        if cwd.is_empty() { None } else { Some(cwd) },
-        120,
-        32,
-    )
-    .await?;
-    println!(
-        "Created terminal {} ({})",
-        terminal.name, terminal.terminal_id
-    );
-    client::attach_terminal(registry, terminal.terminal_id).await
-}
-
-async fn terminals_menu(registry: &Registry) -> Result<()> {
-    loop {
-        heading("Terminals");
-        println!("  1. List terminals");
-        println!("  2. Create a terminal");
-        println!("  3. Open/attach a terminal");
-        println!("  4. Close a terminal");
-        println!("  0. Back");
-        match read_choice(
-            "Select",
-            &[
-                "List terminals",
-                "Create a terminal",
-                "Open or attach a terminal",
-                "Close a terminal",
-            ],
-        )? {
-            Some(1) => list_terminals_flow(registry).await?,
-            Some(2) => {
-                if let Some(runtime) = choose_runtime(registry)? {
-                    create_and_attach(registry, &runtime).await?;
-                }
-            }
-            Some(3) => open_terminal_flow(registry).await?,
-            Some(4) => close_terminal_flow(registry).await?,
-            Some(usize::MAX) => {}
-            Some(_) | None => break,
-        }
-    }
-    Ok(())
-}
-
-async fn list_terminals_flow(registry: &Registry) -> Result<()> {
-    heading("Terminals");
-    let runtime = choose_runtime(registry)?;
-    let Some(runtime) = runtime else {
-        return Ok(());
-    };
-    match client::list_terminals(registry, Some(&runtime)).await {
-        Ok(items) if items.is_empty() => println!("No saved terminals for {runtime}."),
-        Ok(items) => {
-            for (_, terminal) in items {
-                println!(
-                    "{}  [{}]  {:?}  {}",
-                    terminal.name, terminal.terminal_id, terminal.status, terminal.cwd
-                );
-            }
-        }
-        Err(error) => println!("Could not list terminals: {error:#}"),
-    }
-    Ok(())
-}
-
-async fn close_terminal_flow(registry: &Registry) -> Result<()> {
-    let records: Vec<_> = registry
-        .list_terminal_records(None)?
-        .into_iter()
-        .filter(|record| {
-            !matches!(
-                record.status.as_str(),
-                "lost" | "closed" | "exited" | "failed"
-            )
-        })
-        .collect();
-    if records.is_empty() {
-        println!("No closable terminals are saved.");
-        return Ok(());
-    }
-    println!("Choose a terminal to close:");
-    for (i, record) in records.iter().enumerate() {
-        println!(
-            "  {}. {}  [{}]  {}",
-            i + 1,
-            record.name,
-            record.terminal_id,
-            record.status
-        );
-    }
-    let labels: Vec<String> = records
-        .iter()
-        .map(|record| {
-            format!(
-                "{}  [{}]  {}",
-                record.name, record.status, record.terminal_id
-            )
-        })
-        .collect();
-    let Some(index) = read_choice("Terminal", &labels)? else {
-        return Ok(());
-    };
-    let record = &records[index - 1];
-    client::close_terminal(registry, record.terminal_id).await?;
-    Ok(())
+    client::open_remote_shell(registry, &runtime_name).await
 }
 
 async fn files_menu(registry: &Registry) -> Result<()> {
@@ -674,10 +410,6 @@ async fn diagnostics_menu(registry: &Registry) -> Result<()> {
                 println!("Rterm {}", env!("CARGO_PKG_VERSION"));
                 println!("Saved runtimes: {}", profiles.len());
                 println!(
-                    "Saved terminals: {}",
-                    registry.list_terminal_records(None)?.len()
-                );
-                println!(
                     "Default runtime: {}",
                     registry
                         .default_runtime()?
@@ -727,14 +459,12 @@ fn help_menu() -> Result<()> {
         println!();
         println!("Examples:");
         println!("  rterm runtime add --name lab --endpoint https://HOST --auth none");
-        println!("  rterm terminal new --runtime lab --name main");
-        println!("  rterm terminal open main");
-        println!("  rterm file upload archive.zip /content/archive.zip --runtime lab");
+        println!("  rterm terminal --runtime lab");
+        println!("  rterm file upload archive.zip /tmp/archive.zip --runtime lab");
         println!();
         println!("Use --help after any command for every available option.");
         match read_choice("Select", &["Search commands by task"])? {
             Some(1) => command_search()?,
-            Some(usize::MAX) => {}
             Some(_) | None => break,
         }
     }
@@ -743,7 +473,7 @@ fn help_menu() -> Result<()> {
 
 fn command_search() -> Result<()> {
     let query = prompt_line(
-        "Search for an action (e.g. add runtime, attach shell, upload file)",
+        "Search for an action (e.g. add runtime, open shell, upload file)",
         None,
     )?
     .to_ascii_lowercase();
@@ -774,24 +504,9 @@ fn command_search() -> Result<()> {
             "rterm runtime remove NAME",
         ),
         (
-            "create terminal",
-            "new shell session",
-            "rterm terminal new --runtime NAME --name SHELL",
-        ),
-        (
-            "open terminal",
-            "attach shell reconnect by terminal name",
-            "rterm terminal open NAME",
-        ),
-        (
-            "list terminals",
-            "show terminal sessions",
-            "rterm terminal list",
-        ),
-        (
-            "close terminal",
-            "terminate shell pty",
-            "rterm terminal close --id UUID",
+            "open remote shell",
+            "connect project linux bash shell in this powershell terminal",
+            "rterm terminal [--runtime NAME]",
         ),
         (
             "upload file",
@@ -820,7 +535,7 @@ fn command_search() -> Result<()> {
     }
     if matches.is_empty() {
         println!(
-            "No matching action. Try words such as runtime, terminal, upload, download or diagnostics."
+            "No matching action. Try words such as runtime, shell, upload, download or diagnostics."
         );
     } else {
         println!("Matching actions:");
@@ -834,7 +549,7 @@ fn command_search() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MenuChoice, move_selection, parse_menu_choice};
+    use super::{MenuChoice, parse_menu_choice};
 
     #[test]
     fn numeric_menu_choices_are_bounded_and_case_insensitive_for_navigation() {
@@ -847,15 +562,5 @@ mod tests {
         assert_eq!(parse_menu_choice("B", 7), MenuChoice::Back);
         assert_eq!(parse_menu_choice("Back", 7), MenuChoice::Back);
         assert_eq!(parse_menu_choice("Q", 7), MenuChoice::Back);
-    }
-
-    #[test]
-    fn arrow_navigation_wraps_without_leaving_the_option_range() {
-        assert_eq!(move_selection(1, -1, 7), 7);
-        assert_eq!(move_selection(7, 1, 7), 1);
-        assert_eq!(move_selection(3, -1, 7), 2);
-        assert_eq!(move_selection(3, 1, 7), 4);
-        assert_eq!(move_selection(1, 0, 7), 1);
-        assert_eq!(move_selection(1, 1, 0), 0);
     }
 }

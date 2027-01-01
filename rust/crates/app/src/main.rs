@@ -4,22 +4,20 @@ mod ssh;
 mod ui;
 
 use anyhow::{Context, Result, bail};
-use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use registry::{Registry, RuntimeProfileInput, format_runtime_lifetime};
 use std::{
-    io::{self, BufRead, Read, Write},
+    io::{self, BufRead},
     path::PathBuf,
 };
-use uuid::Uuid;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "rterm",
     bin_name = "rterm",
     version,
-    about = "Open the interactive Rterm menu or manage Linux runtimes and PTY terminals",
-    long_about = "Rterm combines a guided interactive menu with a complete scriptable command line.\n\nRun rterm to open the menu, or use direct commands such as rterm runtime list."
+    about = "Open a remote Linux shell or manage runtime connections",
+    long_about = "Run rterm for the interactive menu, or rterm terminal to open a remote shell in this terminal. Manage connection profiles with rterm runtime."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -33,8 +31,9 @@ enum Commands {
         action: Option<RuntimeCommands>,
     },
     Terminal {
-        #[command(subcommand)]
-        action: Option<TerminalCommands>,
+        /// Runtime profile to open. Uses the default or sole configured runtime when omitted.
+        #[arg(long)]
+        runtime: Option<String>,
     },
     File {
         #[command(subcommand)]
@@ -162,61 +161,6 @@ enum FileCommands {
         #[arg(long, default_value_t = 1024 * 1024)]
         chunk_bytes: usize,
         /// Legacy compatibility flag; downloads never prompt and replacements are atomic.
-        #[arg(long, hide = true)]
-        yes: bool,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum TerminalCommands {
-    #[command(alias = "new")]
-    Create {
-        #[arg(long)]
-        runtime: Option<String>,
-        #[arg(long)]
-        name: Option<String>,
-        #[arg(long)]
-        shell: Option<String>,
-        #[arg(long)]
-        cwd: Option<String>,
-        #[arg(long, default_value_t = 120)]
-        cols: u16,
-        #[arg(long, default_value_t = 32)]
-        rows: u16,
-        /// Emit the newly created terminal record as JSON.
-        #[arg(long)]
-        json: bool,
-    },
-    List {
-        #[arg(long)]
-        runtime: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Attach to an exact immutable TerminalId.
-    Attach {
-        #[arg(long)]
-        id: Uuid,
-    },
-    /// Attach using a unique local terminal name.
-    Open { name: String },
-    Read {
-        #[arg(long)]
-        id: Uuid,
-        #[arg(long, default_value_t = 0)]
-        after_seq: u64,
-        #[arg(long, default_value_t = 512)]
-        max_frames: usize,
-    },
-    /// Write bytes read from stdin to exactly one TerminalId. Input is never replayed automatically.
-    Write {
-        #[arg(long)]
-        id: Uuid,
-    },
-    Close {
-        #[arg(long)]
-        id: Uuid,
-        /// Legacy compatibility flag; closing a terminal never prompts.
         #[arg(long, hide = true)]
         yes: bool,
     },
@@ -380,118 +324,16 @@ async fn main() -> Result<()> {
                 println!("Runtime profile removed: {name}");
             }
         },
-        Some(Commands::Terminal { action: None }) => {
-            if ui::is_interactive() {
-                ui::run_section(&registry, "terminal").await?;
-            } else {
+
+        Some(Commands::Terminal { runtime }) => {
+            if !ui::is_interactive() {
                 bail!(
-                    "terminal actions require a subcommand in non-interactive mode; run 'rterm terminal --help'"
+                    "remote shell requires an interactive terminal; run 'rterm terminal' in PowerShell or Windows Terminal"
                 );
             }
+            let runtime = resolve_runtime(&registry, runtime.as_deref(), true)?;
+            client::open_remote_shell(&registry, &runtime).await?;
         }
-        Some(Commands::Terminal {
-            action: Some(action),
-        }) => match action {
-            TerminalCommands::Create {
-                runtime,
-                name,
-                shell,
-                cwd,
-                cols,
-                rows,
-                json,
-            } => {
-                let runtime = resolve_runtime(&registry, runtime.as_deref(), !json)?;
-                let name = match name {
-                    Some(value) => value,
-                    None if ui::is_interactive() && !json => {
-                        ui::prompt_line("Terminal name", Some("main"))?
-                    }
-                    None => bail!("missing --name; use 'rterm terminal new --help'"),
-                };
-                let terminal =
-                    client::create_terminal(&registry, &runtime, &name, shell, cwd, cols, rows)
-                        .await?;
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&terminal)?);
-                } else {
-                    println!("Terminal created.");
-                    println!("Name: {}", terminal.name);
-                    println!("Terminal ID: {}", terminal.terminal_id);
-                    println!("Runtime instance ID: {}", terminal.runtime_instance_id);
-                    println!("Attach with: rterm terminal open {}", terminal.name);
-                }
-            }
-            TerminalCommands::List { runtime, json } => {
-                let terminals = client::list_terminals(&registry, runtime.as_deref()).await?;
-                if json {
-                    let records: Vec<_> = terminals
-                        .into_iter()
-                        .map(|(runtime, terminal)| {
-                            serde_json::json!({
-                                "runtime": runtime,
-                                "terminal_id": terminal.terminal_id,
-                                "runtime_instance_id": terminal.runtime_instance_id,
-                                "name": terminal.name,
-                                "status": terminal.status,
-                                "shell": terminal.shell,
-                                "cwd": terminal.cwd,
-                                "last_output_seq": terminal.last_output_seq,
-                            })
-                        })
-                        .collect();
-                    println!("{}", serde_json::to_string_pretty(&records)?);
-                } else if terminals.is_empty() {
-                    println!("No terminals discovered.");
-                } else {
-                    for (runtime_name, terminal) in terminals {
-                        println!(
-                            "{}  [{}]  runtime={}  status={:?}  cwd={}",
-                            terminal.name,
-                            terminal.terminal_id,
-                            runtime_name,
-                            terminal.status,
-                            terminal.cwd
-                        );
-                    }
-                }
-            }
-            TerminalCommands::Attach { id } => client::attach_terminal(&registry, id).await?,
-            TerminalCommands::Open { name } => {
-                let (_profile, record) = registry.find_terminal_by_name(&name)?;
-                client::attach_terminal(&registry, record.terminal_id).await?;
-            }
-            TerminalCommands::Read {
-                id,
-                after_seq,
-                max_frames,
-            } => {
-                let (frames, next_seq, oldest_seq, gap) =
-                    client::read_output(&registry, id, after_seq, max_frames).await?;
-                if gap {
-                    eprintln!(
-                        "OUTPUT_GAP terminal_id={id} requested_after={after_seq} oldest_available={oldest_seq}"
-                    );
-                }
-                for frame in frames {
-                    let bytes = B64.decode(&frame.data_b64)?;
-                    io::stdout().lock().write_all(&bytes)?;
-                }
-                eprintln!("next_seq={next_seq} oldest_seq={oldest_seq} gap={gap}");
-            }
-            TerminalCommands::Write { id } => {
-                let mut input = Vec::new();
-                io::stdin()
-                    .read_to_end(&mut input)
-                    .context("could not read terminal input from stdin")?;
-                let accepted = client::write_terminal(&registry, id, &input).await?;
-                println!("accepted_bytes={accepted}");
-            }
-            TerminalCommands::Close { id, yes: _ } => {
-                client::close_terminal(&registry, id).await?;
-                println!("Terminal closed: {id}");
-            }
-        },
         Some(Commands::File { action: None }) => {
             if ui::is_interactive() {
                 ui::run_section(&registry, "file").await?;
@@ -585,10 +427,6 @@ async fn main() -> Result<()> {
         Some(Commands::Doctor) => {
             println!("Rterm {}", env!("CARGO_PKG_VERSION"));
             println!("Saved runtimes: {}", registry.list_runtimes()?.len());
-            println!(
-                "Saved terminals: {}",
-                registry.list_terminal_records(None)?.len()
-            );
             println!(
                 "Default runtime: {}",
                 registry
@@ -1013,24 +851,48 @@ mod tests {
     }
 
     #[test]
-    fn terminal_open_uses_name_and_close_needs_no_confirmation() {
-        let cli = Cli::try_parse_from(["rterm", "terminal", "open", "main"]).expect("open by name");
-        assert!(
-            matches!(cli.command, Some(Commands::Terminal { action: Some(TerminalCommands::Open { name }) }) if name=="main")
-        );
-        let cli = Cli::try_parse_from([
-            "rterm",
-            "terminal",
-            "close",
-            "--id",
-            "00000000-0000-7000-8000-000000000001",
-        ])
-        .expect("close without confirmation");
+    fn terminal_command_opens_the_selected_runtime_directly() {
+        let cli = Cli::try_parse_from(["rterm", "terminal"]).expect("open default runtime");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Terminal { runtime: None })
+        ));
+
+        let cli = Cli::try_parse_from(["rterm", "terminal", "--runtime", "lab"])
+            .expect("open explicitly selected runtime");
         assert!(matches!(
             cli.command,
             Some(Commands::Terminal {
-                action: Some(TerminalCommands::Close { yes: false, .. })
-            })
+                runtime: Some(ref name)
+            }) if name == "lab"
         ));
+
+        assert!(Cli::try_parse_from(["rterm", "terminal", "open", "main"]).is_err());
+        assert!(
+            Cli::try_parse_from(["rterm", "terminal", "--runtime", "lab", "--name", "main"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "rterm",
+                "terminal",
+                "--runtime",
+                "lab",
+                "--shell",
+                "/bin/zsh"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "rterm",
+                "terminal",
+                "--runtime",
+                "lab",
+                "--cwd",
+                "/workspace"
+            ])
+            .is_err()
+        );
     }
 }

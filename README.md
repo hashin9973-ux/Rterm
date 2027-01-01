@@ -1,6 +1,6 @@
 # Rterm
 
-Rterm is a native terminal application for connecting to Linux runtimes, managing persistent PTY sessions, and transferring files. It combines a numbered interactive menu with a complete command-line interface.
+Rterm is a native terminal client for opening an interactive Linux shell directly inside the current PowerShell or Windows Terminal window, and transferring files. It combines a numbered menu with direct commands for runtime setup.
 
 ## Install on Windows
 
@@ -34,21 +34,20 @@ This opens the interactive home screen when stdin and stdout are connected to a 
 ```text
 RTERM
 
-  1. Open a terminal
+  1. Open a remote shell
   2. Runtimes
-  3. Terminals
-  4. Files and transfers
-  5. Diagnostics
-  6. Settings
-  7. Help and commands
+  3. Files and transfers
+  4. Diagnostics
+  5. Settings
+  6. Help and commands
   0. Quit
 
 Select:
 ```
 
-Use the Up/Down arrows to move through options; the current selection is shown beside the prompt. Press Enter to select, or press 1-9 as a shortcut. Esc or 0 goes back; q goes back (or exits from Home); ? shows keyboard help. The menu guides you through runtime selection, creating or attaching to terminals, and file transfers.
+Enter the number shown beside an action. Enter 0 or q to go back. Open a remote shell uses the default runtime automatically, or asks you to select a runtime when there are multiple profiles and no default is set.
 
-The command line remains available for scripts and advanced use. In an interactive terminal, incomplete commands such as `rterm runtime add`, `rterm terminal new`, `rterm file upload` and `rterm file download` guide you through missing values. Redirected and CI execution never prompts. `--help` and `--version` always print normal CLI output.
+The command line remains available for scripts and advanced use. In an interactive terminal, incomplete runtime and file-transfer commands guide you through missing values. Opening a remote shell does not ask for a shell command, working directory or terminal name. Redirected and CI execution never prompts. --help and --version always print normal CLI output.
 
 ## Temporary Linux runtime
 
@@ -62,15 +61,14 @@ Rterm connects to Linux agents through an endpoint. The endpoint may be a stable
 
 ~~~powershell
 rterm runtime add --name linux-temp --endpoint https://<temporary-host> --auth none --ttl 12h
-rterm terminal new --runtime linux-temp --name main --shell /bin/bash --cwd /home/user
-rterm terminal open main
+rterm terminal --runtime linux-temp
 ~~~
 
-No preset is required. HTTPS is normalized to WSS /ws; transport, authentication and lifetime are independent. New runtime profiles are temporary by default with a 12-hour renewable lease. A successful connection renews the lease. Expired profiles and their saved terminal/runtime records are pruned automatically when Rterm next starts or lists runtimes. Existing generic and SSH profiles remain persistent. Existing profiles remain persistent. New profiles default to a renewable 12-hour lease; use --persistent for long-lived profiles. Use --persistent only for endpoints that should remain saved indefinitely, or set a different duration with --ttl 2d.
+No preset is required. HTTPS is normalized to WSS /ws; transport, authentication and lifetime are independent. New runtime profiles are temporary by default with a 12-hour renewable lease. A successful connection renews the lease. Expired temporary runtime profiles are pruned automatically when Rterm next starts or lists runtimes. Existing generic and SSH profiles remain persistent. Existing profiles remain persistent. New profiles default to a renewable 12-hour lease; use --persistent for long-lived profiles. Use --persistent only for endpoints that should remain saved indefinitely, or set a different duration with --ttl 2d.
 
 The notebook generates a unique local runtime-profile name from each tunnel session, so restarting it does not collide with the previous profile. Each new temporary profile expires after 12 hours unless an active connection renews it. It uses Cloudflare's temporary tunnel service to expose the loopback-only agent. The generated hostname is an ephemeral network address, not a runtime identifier. The notebook also installs cloudflared into the user-local bin directory when needed and verifies its release SHA-256; root/apt access is not required.
 
-**Security:** no agent login is enabled for this temporary endpoint. Anyone holding the URL has full access to all PTYs and files in that runtime. Do not mount Google Drive, credentials, API keys, private datasets or sensitive files. Stop the supervisor cell when finished.
+**Security:** no agent login is enabled for this temporary endpoint. Anyone holding the URL has full access to the runtime shell and file-transfer operations. Do not mount Google Drive, credentials, API keys, private datasets or sensitive files. Stop the supervisor cell when finished.
 
 Routine runtime removal, PTY close and atomic file replacement do not ask for confirmation. File transfers verify SHA-256 and replace the destination only after a complete transfer.
 
@@ -94,17 +92,17 @@ rterm runtime remove server
 
 Endpoint schemes infer transport: `https://` and `wss://` select WebSocket; `ssh://` selects SSH forwarding. You can supply `--transport websocket|ssh` explicitly. Bearer is the safe default. Tokens are requested through a hidden prompt or supplied using a one-shot `--token-stdin` input line; they are never accepted as command-line arguments or stored in endpoint URLs.
 
-### Terminals
+### Remote shell
 
-```powershell
-rterm terminal new --runtime linux-temp --name main --shell /bin/bash --cwd /home/user
-rterm terminal list --runtime linux-temp
-rterm terminal open main
-rterm terminal attach --id <terminal-uuid>
-rterm terminal close --id <terminal-uuid>
-```
+~~~powershell
+# Uses the default or sole configured runtime.
+rterm terminal
 
-A terminal name must resolve uniquely in the local registry; all agent operations still use its immutable TerminalId. Detaching with Ctrl+] leaves the remote PTY running while its agent/runtime remains alive.
+# Or select a specific runtime.
+rterm terminal --runtime linux-temp
+~~~
+
+On Windows, Rterm resolves the nearest interactive-shell ancestor that is also listed as attached to the current console, and prints its PID and executable before projecting remote output. If that relationship cannot be verified, it reports the PID as unavailable rather than guessing. The shell is created and attached over one connection. The agent chooses its configured default shell and working directory; the direct-shell workflow has no terminal-name, shell-path or working-directory prompt. Press Ctrl+] or type exit to return to Rterm. The connection-owned PTY is closed when that client connection ends. The local catalogue UI is removed; historical TerminalId and runtime-instance records are retained for compatibility.
 
 ### File transfer
 
@@ -117,7 +115,7 @@ If only one runtime exists, Rterm can select it automatically. Otherwise set a d
 
 ## Public-room security model
 
-Anonymous mode has no per-user identity or privacy. **Anyone who can reach the temporary tunnel endpoint can access every terminal and all file-transfer operations in that runtime.** The URL is a public locator, not a private account or authorization boundary.
+Anonymous mode has no per-user identity or privacy. **Anyone who can reach the temporary tunnel endpoint can access the remote shell and all file-transfer operations in that runtime.** The URL is a public locator, not a private account or authorization boundary.
 
 Use only in a disposable Linux runtime. Do not mount Google Drive or attach credentials, API keys, private datasets or other sensitive files. Keep the notebook supervisor cell running while connected and use its Stop runtime button when finished. Starting a new temporary tunnel creates a different hostname; the previous URL stops working when its process stops.
 

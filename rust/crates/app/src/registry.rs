@@ -71,6 +71,7 @@ fn format_duration_ms(milliseconds: u64) -> String {
     parts.join(" ")
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct TerminalRecord {
     pub terminal_id: Uuid,
@@ -233,9 +234,9 @@ impl Registry {
                 "ALTER TABLE runtime_profiles ADD COLUMN ttl_ms INTEGER;
                  ALTER TABLE runtime_profiles ADD COLUMN expires_at_unix_ms INTEGER;",
             )?;
-            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            transaction.pragma_update(None, "user_version", 3_i64)?;
             transaction.commit()?;
-            version = SCHEMA_VERSION;
+            version = 3;
         }
 
         if version != SCHEMA_VERSION {
@@ -632,6 +633,7 @@ impl Registry {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn ensure_terminal_name_available(&self, name: &str) -> Result<()> {
         let exists: bool = self.connect()?.query_row(
             "SELECT EXISTS(SELECT 1 FROM terminals WHERE name=?1 COLLATE NOCASE)",
@@ -644,6 +646,7 @@ impl Registry {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn save_terminal(
         &self,
         runtime: &RuntimeProfile,
@@ -730,6 +733,7 @@ impl Registry {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn find_terminal(&self, terminal_id: Uuid) -> Result<(RuntimeProfile, TerminalRecord)> {
         let connection = self.connect()?;
         let row = connection.query_row(
@@ -765,20 +769,7 @@ impl Registry {
         Ok((self.runtime_by_id(runtime_id)?, record))
     }
 
-    pub fn find_terminal_by_name(&self, name: &str) -> Result<(RuntimeProfile, TerminalRecord)> {
-        let terminal_id: Option<String> = self
-            .connect()?
-            .query_row(
-                "SELECT terminal_id FROM terminals WHERE name=?1 COLLATE NOCASE",
-                params![name.trim()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let terminal_id = terminal_id.ok_or_else(|| anyhow!("terminal not found: {name}"))?;
-        let id = Uuid::parse_str(&terminal_id).context("invalid terminal ID in registry")?;
-        self.find_terminal(id)
-    }
-
+    #[cfg(test)]
     pub fn list_terminal_records(
         &self,
         runtime_filter: Option<Uuid>,
@@ -806,24 +797,9 @@ impl Registry {
         }
         Ok(result)
     }
-
-    pub fn update_terminal_cursor(&self, terminal_id: Uuid, cursor: u64) -> Result<()> {
-        self.connect()?.execute(
-            "UPDATE terminals SET last_output_seq=MAX(last_output_seq,?2) WHERE terminal_id=?1",
-            params![terminal_id.to_string(), cursor as i64],
-        )?;
-        Ok(())
-    }
-
-    pub fn update_terminal_status(&self, terminal_id: Uuid, status: &str) -> Result<()> {
-        self.connect()?.execute(
-            "UPDATE terminals SET status=?2 WHERE terminal_id=?1",
-            params![terminal_id.to_string(), status],
-        )?;
-        Ok(())
-    }
 }
 
+#[cfg(test)]
 fn parse_uuid_column(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Uuid> {
     let value: String = row.get(column)?;
     Uuid::parse_str(&value).map_err(|error| {
@@ -835,6 +811,7 @@ fn parse_uuid_column(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result
     })
 }
 
+#[cfg(test)]
 fn terminal_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TerminalRecord> {
     Ok(TerminalRecord {
         terminal_id: parse_uuid_column(row, 0)?,
@@ -954,6 +931,22 @@ fn now_ms() -> u64 {
 mod tests {
     use super::*;
     use rterm_protocol::TerminalStatus;
+
+    #[derive(Debug, PartialEq)]
+    struct RuntimeInstanceSnapshot {
+        instance_id: String,
+        runtime_profile_id: String,
+        agent_version: String,
+        protocol_version: i64,
+        hostname: String,
+        os: String,
+        architecture: String,
+        capabilities_json: String,
+        state: String,
+        first_seen_at_unix_ms: i64,
+        last_seen_at_unix_ms: i64,
+        lost_at_unix_ms: Option<i64>,
+    }
 
     fn temporary_registry() -> (Registry, PathBuf) {
         let path = std::env::temp_dir().join(format!("rterm-registry-{}.sqlite3", Uuid::now_v7()));
@@ -1590,6 +1583,7 @@ mod tests {
                 None,
                 "wss://generic.example/ws",
                 "generic-credential",
+                10_i64,
             ),
             (
                 "ssh",
@@ -1597,6 +1591,7 @@ mod tests {
                 None,
                 "ssh://builder@ssh.example:2222/7447",
                 "ssh-credential",
+                10_i64,
             ),
             (
                 "websocket",
@@ -1604,6 +1599,7 @@ mod tests {
                 Some("colab"),
                 "wss://colab.example/ws",
                 "anonymous:anon",
+                10_i64,
             ),
             (
                 "websocket",
@@ -1611,12 +1607,13 @@ mod tests {
                 Some("colab"),
                 "wss://legacy.example/ws",
                 "legacy-colab-credential",
+                10_i64,
             ),
         ];
         for (index, id) in ids.iter().enumerate() {
-            let actual: (String, String, Option<String>, String, String, String) = connection
+            let actual: (String, String, Option<String>, String, String, String, i64) = connection
                 .query_row(
-                    "SELECT transport,auth_mode,preset,endpoint,credential_ref,provider
+                    "SELECT transport,auth_mode,preset,endpoint,credential_ref,provider,created_at_unix_ms
                  FROM runtime_profiles WHERE profile_id=?1",
                     params![id.to_string()],
                     |row| {
@@ -1627,6 +1624,7 @@ mod tests {
                             row.get(3)?,
                             row.get(4)?,
                             row.get(5)?,
+                            row.get(6)?,
                         ))
                     },
                 )
@@ -1640,26 +1638,97 @@ mod tests {
                     expected[index].3.to_owned(),
                     expected[index].4.to_owned(),
                     profiles[index].1.to_owned(),
+                    expected[index].5,
                 )
             );
         }
 
-        let preserved: (String, String, String, i64) = connection
+        let preserved_terminal: (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            i64,
+            i64,
+        ) = connection
             .query_row(
-                "SELECT terminal_id,runtime_profile_id,runtime_instance_id,last_output_seq
-             FROM terminals WHERE name='preserved-shell'",
+                "SELECT terminal_id,runtime_profile_id,runtime_instance_id,name,status,
+                        shell,cwd,last_output_seq,created_at_unix_ms
+                 FROM terminals WHERE name='preserved-shell'",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                    ))
+                },
             )
             .expect("read existing terminal");
         assert_eq!(
-            preserved,
+            preserved_terminal,
             (
                 terminal_id.to_string(),
                 ids[0].to_string(),
                 instance_id.to_string(),
-                77
+                "preserved-shell".to_owned(),
+                "detached".to_owned(),
+                "/bin/bash".to_owned(),
+                "/workspace".to_owned(),
+                77,
+                12,
             )
+        );
+        let preserved_instance: RuntimeInstanceSnapshot = connection
+            .query_row(
+                "SELECT instance_id,runtime_profile_id,agent_version,protocol_version,
+                        hostname,os,architecture,capabilities_json,state,
+                        first_seen_at_unix_ms,last_seen_at_unix_ms,lost_at_unix_ms
+                 FROM runtime_instances WHERE instance_id=?1",
+                params![instance_id.to_string()],
+                |row| {
+                    Ok(RuntimeInstanceSnapshot {
+                        instance_id: row.get(0)?,
+                        runtime_profile_id: row.get(1)?,
+                        agent_version: row.get(2)?,
+                        protocol_version: row.get(3)?,
+                        hostname: row.get(4)?,
+                        os: row.get(5)?,
+                        architecture: row.get(6)?,
+                        capabilities_json: row.get(7)?,
+                        state: row.get(8)?,
+                        first_seen_at_unix_ms: row.get(9)?,
+                        last_seen_at_unix_ms: row.get(10)?,
+                        lost_at_unix_ms: row.get(11)?,
+                    })
+                },
+            )
+            .expect("read existing runtime instance");
+        assert_eq!(
+            preserved_instance,
+            RuntimeInstanceSnapshot {
+                instance_id: instance_id.to_string(),
+                runtime_profile_id: ids[0].to_string(),
+                agent_version: "old-agent".to_owned(),
+                protocol_version: 1,
+                hostname: "host".to_owned(),
+                os: "linux".to_owned(),
+                architecture: "x86_64".to_owned(),
+                capabilities_json: "[\"pty\"]".to_owned(),
+                state: "ready".to_owned(),
+                first_seen_at_unix_ms: 10,
+                last_seen_at_unix_ms: 20,
+                lost_at_unix_ms: None,
+            }
         );
         drop(connection);
         drop(registry);
@@ -1697,6 +1766,32 @@ mod tests {
     }
 
     #[test]
+    fn runtime_resolution_prefers_explicit_then_default_then_single_profile() {
+        let (registry, path) = temporary_registry();
+        assert!(registry.resolve_runtime_name(None).is_err());
+
+        let first = insert_profile(&registry, "first-runtime");
+        assert_eq!(registry.resolve_runtime_name(None).unwrap(), first.name);
+
+        let second = insert_profile(&registry, "second-runtime");
+        assert!(registry.resolve_runtime_name(None).is_err());
+        assert_eq!(
+            registry
+                .resolve_runtime_name(Some("first-runtime"))
+                .unwrap(),
+            first.name
+        );
+
+        registry.set_default_runtime("second-runtime").unwrap();
+        assert_eq!(registry.resolve_runtime_name(None).unwrap(), second.name);
+
+        drop(registry);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite3-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite3-shm"));
+    }
+
+    #[test]
     fn terminal_identity_survives_restart_and_runtime_replacement_marks_it_lost() {
         let (registry, path) = temporary_registry();
         let profile = insert_profile(&registry, "persistence-test");
@@ -1716,9 +1811,15 @@ mod tests {
         let (persisted_profile, persisted) = reopened
             .find_terminal(terminal_id)
             .expect("persisted terminal lookup");
+        assert_eq!(persisted.terminal_id, terminal_id);
+        assert_eq!(persisted.runtime_profile_id, profile.profile_id);
         assert_eq!(persisted_profile.profile_id, profile.profile_id);
         assert_eq!(persisted.runtime_instance_id, first_instance);
         assert_eq!(persisted.name, "persistent-shell");
+        assert_eq!(persisted.status, "running");
+        assert_eq!(persisted.shell, original.shell);
+        assert_eq!(persisted.cwd, original.cwd);
+        assert_eq!(persisted.last_output_seq, original.last_output_seq);
 
         let replacement_instance = Uuid::now_v7();
         reopened

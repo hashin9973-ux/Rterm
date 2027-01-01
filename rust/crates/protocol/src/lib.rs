@@ -53,6 +53,9 @@ pub enum AgentRequest {
     CreateTerminal {
         request_id: Uuid,
         name: String,
+        /// The agent owns this shell for the lifetime of this WebSocket connection.
+        #[serde(default)]
+        ephemeral: bool,
         shell: Option<String>,
         cwd: Option<String>,
         cols: u16,
@@ -209,6 +212,7 @@ mod tests {
         let request = AgentRequest::CreateTerminal {
             request_id: Uuid::now_v7(),
             name: "build-linux".to_owned(),
+            ephemeral: false,
             shell: Some("/bin/bash".to_owned()),
             cwd: Some("/tmp".to_owned()),
             cols: 120,

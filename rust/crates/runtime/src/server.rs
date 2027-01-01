@@ -5,7 +5,11 @@ use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use futures_util::{SinkExt, StreamExt};
 use rterm_protocol::{AgentEvent, AgentRequest};
-use std::{collections::HashMap, net::SocketAddr, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+    sync::{Arc, Mutex as StdMutex},
+};
 use subtle::ConstantTimeEq;
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -517,6 +521,58 @@ fn authorize_request(headers: &http::HeaderMap, token: Option<&str>) -> bool {
     expected.len() == actual.len() && bool::from(expected.ct_eq(actual))
 }
 
+struct ConnectionOwnedTerminalCleanup {
+    manager: TerminalManager,
+    terminal_ids: Arc<StdMutex<HashSet<Uuid>>>,
+}
+
+impl ConnectionOwnedTerminalCleanup {
+    async fn close_all(&mut self) {
+        // Keep every ID registered until its manager session is actually gone.
+        // If this future is cancelled while a blocking child kill/reap is in
+        // flight, Drop can still retry the remaining IDs.
+        let terminal_ids = self
+            .terminal_ids
+            .lock()
+            .map(|ids| ids.iter().copied().collect::<Vec<_>>())
+            .unwrap_or_default();
+        for terminal_id in terminal_ids {
+            if let Err(error) = self.manager.close_terminal(terminal_id).await {
+                debug!(%terminal_id, %error, "could not clean up connection-owned shell");
+            }
+            if self.manager.get_terminal(terminal_id).await.is_err()
+                && let Ok(mut ids) = self.terminal_ids.lock()
+            {
+                ids.remove(&terminal_id);
+            }
+        }
+    }
+}
+
+impl Drop for ConnectionOwnedTerminalCleanup {
+    fn drop(&mut self) {
+        let terminal_ids = self
+            .terminal_ids
+            .lock()
+            .map(|mut ids| ids.drain().collect::<Vec<_>>())
+            .unwrap_or_default();
+        if terminal_ids.is_empty() {
+            return;
+        }
+
+        let manager = self.manager.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                for terminal_id in terminal_ids {
+                    if let Err(error) = manager.close_terminal(terminal_id).await {
+                        debug!(%terminal_id, %error, "could not clean up connection-owned shell");
+                    }
+                }
+            });
+        }
+    }
+}
+
 async fn run_protocol<S>(
     websocket: WebSocketStream<S>,
     manager: TerminalManager,
@@ -531,6 +587,16 @@ where
     let event_tx = EventSender::new(queued_tx, limits.max_outbound_bytes_per_connection);
     let mut send_task = AbortOnDrop::new(tokio::spawn(writer_loop(sink, event_rx)));
 
+    let mut attachments: HashMap<Uuid, AbortOnDrop<()>> = HashMap::new();
+    let connection_owned_ids = Arc::new(StdMutex::new(HashSet::new()));
+    let mut connection_owned_cleanup = ConnectionOwnedTerminalCleanup {
+        manager: manager.clone(),
+        terminal_ids: Arc::clone(&connection_owned_ids),
+    };
+
+    // Capture all protocol-loop failures so teardown remains awaited even when
+    // a send, attachment pump or WebSocket operation returns early.
+    let protocol_result: Result<()> = async {
     send_event(
         &event_tx,
         AgentEvent::Hello {
@@ -538,7 +604,6 @@ where
         },
     )
     .await?;
-    let mut attachments: HashMap<Uuid, AbortOnDrop<()>> = HashMap::new();
     let mut upload: Option<(Uuid, UploadSession, Option<OwnedSemaphorePermit>)> = None;
     let (attachment_failure_tx, mut attachment_failure_rx) =
         tokio::sync::watch::channel::<Option<String>>(None);
@@ -634,12 +699,19 @@ where
                     AgentRequest::CreateTerminal {
                         request_id,
                         name,
+                        ephemeral,
                         shell,
                         cwd,
                         cols,
                         rows,
                     } => match manager.create_terminal(name, shell, cwd, cols, rows).await {
                         Ok(terminal) => {
+                            if ephemeral {
+                                connection_owned_ids
+                                    .lock()
+                                    .expect("connection-owned terminal set poisoned")
+                                    .insert(terminal.terminal_id);
+                            }
                             send_event(&event_tx, AgentEvent::TerminalCreated { terminal }).await?;
                         }
                         Err(error) => {
@@ -890,6 +962,10 @@ where
                     AgentRequest::Close { terminal_id } => {
                         match manager.close_terminal(terminal_id).await {
                             Ok(()) => {
+                                connection_owned_ids
+                                    .lock()
+                                    .expect("connection-owned terminal set poisoned")
+                                    .remove(&terminal_id);
                                 send_event(&event_tx, AgentEvent::Closed { terminal_id }).await?
                             }
                             Err(error) => {
@@ -908,13 +984,30 @@ where
                     AgentRequest::Status { terminal_id } => {
                         match manager.get_terminal(terminal_id).await {
                             Ok(terminal) => {
-                                send_event(
-                                    &event_tx,
-                                    AgentEvent::TerminalStatus {
-                                        terminal: terminal.info(),
-                                    },
-                                )
-                                .await?
+                                let status =
+                                    tokio::task::spawn_blocking(move || terminal.refresh_status())
+                                        .await
+                                        .context("terminal status worker failed")?;
+                                match status {
+                                    Ok(terminal) => {
+                                        send_event(
+                                            &event_tx,
+                                            AgentEvent::TerminalStatus { terminal },
+                                        )
+                                        .await?
+                                    }
+                                    Err(error) => {
+                                        send_event(
+                                            &event_tx,
+                                            AgentEvent::Error {
+                                                request_id: None,
+                                                code: "status_failed".into(),
+                                                message: error.to_string(),
+                                            },
+                                        )
+                                        .await?
+                                    }
+                                }
                             }
                             Err(error) => {
                                 send_event(
@@ -1168,13 +1261,22 @@ where
         }
     }
 
+        Ok(())
+    }
+    .await;
+
     for (_, task) in attachments {
         task.abort();
+        let _ = task.join().await;
     }
-    upload.take();
     drop(event_tx);
-    let _ = send_task.join().await;
-    Ok(())
+    if send_task.wait().is_finished() {
+        send_task.abort();
+    } else {
+        let _ = send_task.join().await;
+    }
+    connection_owned_cleanup.close_all().await;
+    protocol_result
 }
 
 async fn send_event(tx: &EventSender, event: AgentEvent) -> Result<()> {
@@ -1969,6 +2071,7 @@ mod integration_tests {
                 serde_json::to_string(&AgentRequest::CreateTerminal {
                     request_id: create_id,
                     name: "integration-shell".into(),
+                    ephemeral: false,
                     shell: None,
                     cwd: None,
                     cols: 100,
@@ -2081,10 +2184,25 @@ mod integration_tests {
             ))
             .await
             .expect("send detach");
-        match next_json(&mut socket).await {
-            AgentEvent::Detached { terminal_id } => assert_eq!(terminal_id, terminal.terminal_id),
-            other => panic!("expected detached acknowledgment, got {other:?}"),
-        }
+        let detached_terminal_id = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match next_json(&mut socket).await {
+                    AgentEvent::Detached { terminal_id } => break terminal_id,
+                    AgentEvent::Output { terminal_id, .. }
+                        if terminal_id == terminal.terminal_id =>
+                    {
+                        // PTY output already queued by the writer may
+                        // precede the control acknowledgement on this
+                        // multiplexed event stream.
+                    }
+                    AgentEvent::OutputGap { .. } => {}
+                    other => panic!("unexpected event while waiting for detach: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("detach acknowledgement timeout");
+        assert_eq!(detached_terminal_id, terminal.terminal_id);
 
         let still_alive = manager
             .get_terminal(terminal.terminal_id)
@@ -2455,6 +2573,7 @@ mod integration_tests {
                 serde_json::to_string(&AgentRequest::CreateTerminal {
                     request_id: create_id,
                     name: "attached-shell".into(),
+                    ephemeral: false,
                     shell: None,
                     cwd: None,
                     cols: 100,
@@ -2678,6 +2797,7 @@ mod anonymous_colab_integration_tests {
                 serde_json::to_string(&AgentRequest::CreateTerminal {
                     request_id: create_id,
                     name: "public-room-shell".into(),
+                    ephemeral: false,
                     shell: None,
                     cwd: None,
                     cols: 80,
@@ -2848,5 +2968,592 @@ mod anonymous_colab_integration_tests {
         let _ = file_socket.close(None).await;
         server.abort();
         fs::remove_dir_all(root).expect("remove anonymous transfer test directory");
+    }
+
+    #[tokio::test]
+    async fn websocket_disconnect_closes_only_connection_owned_pty_and_reaps_child() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let manager = TerminalManager::new(
+            "cleanup-test".into(),
+            std::env::consts::OS.into(),
+            std::env::consts::ARCH.into(),
+            1024 * 1024,
+            4,
+        );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind cleanup test agent");
+        let address = listener.local_addr().expect("cleanup test address");
+        let server_manager = manager.clone();
+        let server = tokio::spawn(async move {
+            let _ = serve_anonymous_with_limits(listener, server_manager, ServerLimits::default())
+                .await;
+        });
+        let endpoint = format!("ws://{address}/ws");
+        let request = endpoint
+            .as_str()
+            .into_client_request()
+            .expect("cleanup test WebSocket request");
+        let (mut socket, _) = tokio_tungstenite::connect_async(request)
+            .await
+            .expect("connect cleanup test client");
+        assert!(matches!(
+            next_event(&mut socket).await,
+            AgentEvent::Hello { .. }
+        ));
+
+        let persistent_request_id = Uuid::now_v7();
+        socket
+            .send(Message::Text(
+                serde_json::to_string(&AgentRequest::CreateTerminal {
+                    request_id: persistent_request_id,
+                    name: "legacy-persistent-shell".into(),
+                    ephemeral: false,
+                    shell: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                })
+                .expect("serialize persistent PTY create")
+                .into(),
+            ))
+            .await
+            .expect("send persistent PTY create");
+        let persistent = match next_event(&mut socket).await {
+            AgentEvent::TerminalCreated { terminal } => terminal,
+            other => panic!("unexpected persistent PTY result: {other:?}"),
+        };
+
+        let ephemeral_request_id = Uuid::now_v7();
+        socket
+            .send(Message::Text(
+                serde_json::to_string(&AgentRequest::CreateTerminal {
+                    request_id: ephemeral_request_id,
+                    name: "connection-owned-shell".into(),
+                    ephemeral: true,
+                    shell: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                })
+                .expect("serialize connection-owned PTY create")
+                .into(),
+            ))
+            .await
+            .expect("send connection-owned PTY create");
+        let ephemeral = match next_event(&mut socket).await {
+            AgentEvent::TerminalCreated { terminal } => terminal,
+            other => panic!("unexpected connection-owned PTY result: {other:?}"),
+        };
+
+        let ephemeral_session = manager
+            .get_terminal(ephemeral.terminal_id)
+            .await
+            .expect("retain PTY session to inspect child termination");
+        socket
+            .send(Message::Text(
+                serde_json::to_string(&AgentRequest::Attach {
+                    terminal_id: ephemeral.terminal_id,
+                    after_seq: 0,
+                })
+                .expect("serialize attach request")
+                .into(),
+            ))
+            .await
+            .expect("send attach request");
+        assert!(matches!(
+            next_event(&mut socket).await,
+            AgentEvent::Attached { terminal_id, .. } if terminal_id == ephemeral.terminal_id
+        ));
+
+        // Drop the live WebSocket without sending Close or Detach.
+        drop(socket);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if manager.get_terminal(ephemeral.terminal_id).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("server disconnect path must remove connection-owned PTY");
+        assert!(
+            manager.get_terminal(persistent.terminal_id).await.is_ok(),
+            "legacy persistent PTY must survive client disconnect"
+        );
+        assert_eq!(
+            ephemeral_session.info().status,
+            rterm_protocol::TerminalStatus::Closed
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let exited = ephemeral_session
+                    .child
+                    .lock()
+                    .expect("lock exited child")
+                    .try_wait()
+                    .expect("inspect child process")
+                    .is_some();
+                if exited {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("connection-owned child process should exit after disconnect");
+
+        server.abort();
+        let _ = server.await;
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn connection_owned_shell_exit_closes_and_reaps_child() {
+        let manager = TerminalManager::new(
+            "shell-exit-test".into(),
+            std::env::consts::OS.into(),
+            std::env::consts::ARCH.into(),
+            1024 * 1024,
+            4,
+        );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind shell-exit test agent");
+        let address = listener.local_addr().expect("shell-exit test address");
+        let server_manager = manager.clone();
+        let server = tokio::spawn(async move {
+            let _ = serve_anonymous_with_limits(listener, server_manager, ServerLimits::default())
+                .await;
+        });
+        let endpoint = format!("ws://{address}/ws");
+        let request = endpoint
+            .as_str()
+            .into_client_request()
+            .expect("shell-exit WS request");
+        let (mut socket, _) = tokio_tungstenite::connect_async(request)
+            .await
+            .expect("connect shell-exit client");
+        assert!(matches!(
+            next_event(&mut socket).await,
+            AgentEvent::Hello { .. }
+        ));
+
+        let request_id = Uuid::now_v7();
+        socket
+            .send(Message::Text(
+                serde_json::to_string(&AgentRequest::CreateTerminal {
+                    request_id,
+                    name: "connection-owned-exit".into(),
+                    ephemeral: true,
+                    shell: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                })
+                .expect("serialize shell-exit PTY create")
+                .into(),
+            ))
+            .await
+            .expect("send shell-exit PTY create");
+        let terminal = match next_event(&mut socket).await {
+            AgentEvent::TerminalCreated { terminal } => terminal,
+            other => panic!("unexpected shell-exit PTY result: {other:?}"),
+        };
+        let session = manager
+            .get_terminal(terminal.terminal_id)
+            .await
+            .expect("retain exited child session");
+
+        socket
+            .send(Message::Text(
+                serde_json::to_string(&AgentRequest::Attach {
+                    terminal_id: terminal.terminal_id,
+                    after_seq: 0,
+                })
+                .expect("serialize shell-exit attach")
+                .into(),
+            ))
+            .await
+            .expect("send shell-exit attach");
+        assert!(matches!(
+            next_event(&mut socket).await,
+            AgentEvent::Attached { terminal_id, .. } if terminal_id == terminal.terminal_id
+        ));
+
+        let exit_command: &[u8] = if cfg!(windows) {
+            b"exit\r\n"
+        } else {
+            b"exit\n"
+        };
+        socket
+            .send(Message::Text(
+                serde_json::to_string(&AgentRequest::Input {
+                    terminal_id: terminal.terminal_id,
+                    request_id: Uuid::now_v7(),
+                    data_b64: B64.encode(exit_command),
+                })
+                .expect("serialize shell exit input")
+                .into(),
+            ))
+            .await
+            .expect("send shell exit input");
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let exited = session
+                    .child
+                    .lock()
+                    .expect("lock shell-exit child")
+                    .try_wait()
+                    .expect("inspect shell-exit child")
+                    .is_some();
+                if exited {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("default shell process should exit after receiving exit input");
+        let exit_status = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                socket
+                    .send(Message::Text(
+                        serde_json::to_string(&AgentRequest::Status {
+                            terminal_id: terminal.terminal_id,
+                        })
+                        .expect("serialize shell-exit status")
+                        .into(),
+                    ))
+                    .await
+                    .expect("request shell-exit status");
+                match next_event(&mut socket).await {
+                    AgentEvent::TerminalStatus { terminal: status }
+                        if status.terminal_id == terminal.terminal_id =>
+                    {
+                        if matches!(
+                            status.status,
+                            rterm_protocol::TerminalStatus::Exited
+                                | rterm_protocol::TerminalStatus::Closed
+                        ) {
+                            break status.status;
+                        }
+                    }
+                    AgentEvent::Error { code, message, .. } => {
+                        panic!("shell-exit error ({code}): {message}")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("remote shell should report process exit");
+        assert!(matches!(
+            exit_status,
+            rterm_protocol::TerminalStatus::Exited | rterm_protocol::TerminalStatus::Closed
+        ));
+
+        socket
+            .send(Message::Text(
+                serde_json::to_string(&AgentRequest::Close {
+                    terminal_id: terminal.terminal_id,
+                })
+                .expect("serialize exited shell close")
+                .into(),
+            ))
+            .await
+            .expect("close exited shell");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match next_event(&mut socket).await {
+                    AgentEvent::Closed { terminal_id } if terminal_id == terminal.terminal_id => {
+                        break;
+                    }
+                    AgentEvent::Error { code, message, .. } => {
+                        panic!("shell close error ({code}): {message}");
+                    }
+                    _ => {} // Drain any final PTY output queued before the close acknowledgement.
+                }
+            }
+        })
+        .await
+        .expect("agent should acknowledge close after forwarding remaining PTY output");
+        assert!(manager.get_terminal(terminal.terminal_id).await.is_err());
+        assert!(
+            session
+                .child
+                .lock()
+                .expect("lock exited child")
+                .try_wait()
+                .expect("inspect exited child")
+                .is_some(),
+            "remote exit must leave the child reaped"
+        );
+
+        drop(socket);
+        server.abort();
+        let _ = server.await;
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn connection_owned_shell_creation_failure_leaves_no_session() {
+        let manager = TerminalManager::new(
+            "shell-create-failure-test".into(),
+            std::env::consts::OS.into(),
+            std::env::consts::ARCH.into(),
+            1024 * 1024,
+            4,
+        );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind create-failure agent");
+        let address = listener.local_addr().expect("create-failure address");
+        let server_manager = manager.clone();
+        let server = tokio::spawn(async move {
+            let _ = serve_anonymous_with_limits(listener, server_manager, ServerLimits::default())
+                .await;
+        });
+        let endpoint = format!("ws://{address}/ws");
+        let request = endpoint
+            .as_str()
+            .into_client_request()
+            .expect("create-failure WS request");
+        let (mut socket, _) = tokio_tungstenite::connect_async(request)
+            .await
+            .expect("connect create-failure client");
+        assert!(matches!(
+            next_event(&mut socket).await,
+            AgentEvent::Hello { .. }
+        ));
+
+        let request_id = Uuid::now_v7();
+        socket
+            .send(Message::Text(
+                serde_json::to_string(&AgentRequest::CreateTerminal {
+                    request_id,
+                    name: "failed-connection-owned-shell".into(),
+                    ephemeral: true,
+                    shell: Some(format!("rterm-missing-shell-{}", Uuid::now_v7())),
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                })
+                .expect("serialize failing shell create")
+                .into(),
+            ))
+            .await
+            .expect("send failing shell create");
+        match next_event(&mut socket).await {
+            AgentEvent::Error {
+                request_id: Some(actual_id),
+                code,
+                ..
+            } => {
+                assert_eq!(actual_id, request_id);
+                assert_eq!(code, "create_failed");
+            }
+            other => panic!("expected shell create failure, got {other:?}"),
+        }
+        assert!(
+            manager.list_terminals().await.is_empty(),
+            "failed PTY creation must not leave a registered session"
+        );
+
+        drop(socket);
+        server.abort();
+        let _ = server.await;
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn websocket_explicit_close_reaps_connection_owned_pty() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let manager = TerminalManager::new(
+            "explicit-close-test".into(),
+            std::env::consts::OS.into(),
+            std::env::consts::ARCH.into(),
+            1024 * 1024,
+            4,
+        );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind explicit-close test agent");
+        let address = listener.local_addr().expect("explicit-close test address");
+        let server_manager = manager.clone();
+        let server = tokio::spawn(async move {
+            let _ = serve_anonymous_with_limits(listener, server_manager, ServerLimits::default())
+                .await;
+        });
+        let endpoint = format!("ws://{address}/ws");
+        let request = endpoint
+            .as_str()
+            .into_client_request()
+            .expect("explicit-close WebSocket request");
+        let (mut socket, _) = tokio_tungstenite::connect_async(request)
+            .await
+            .expect("connect explicit-close client");
+        assert!(matches!(
+            next_event(&mut socket).await,
+            AgentEvent::Hello { .. }
+        ));
+
+        let request_id = Uuid::now_v7();
+        socket
+            .send(Message::Text(
+                serde_json::to_string(&AgentRequest::CreateTerminal {
+                    request_id,
+                    name: "explicit-close-shell".into(),
+                    ephemeral: true,
+                    shell: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                })
+                .expect("serialize connection-owned PTY create")
+                .into(),
+            ))
+            .await
+            .expect("send connection-owned PTY create");
+        let terminal = match next_event(&mut socket).await {
+            AgentEvent::TerminalCreated { terminal } => terminal,
+            other => panic!("unexpected PTY create response: {other:?}"),
+        };
+        let session = manager
+            .get_terminal(terminal.terminal_id)
+            .await
+            .expect("retain PTY to observe child exit");
+
+        socket
+            .send(Message::Text(
+                serde_json::to_string(&AgentRequest::Close {
+                    terminal_id: terminal.terminal_id,
+                })
+                .expect("serialize close")
+                .into(),
+            ))
+            .await
+            .expect("send explicit close");
+        assert!(matches!(
+            next_event(&mut socket).await,
+            AgentEvent::Closed { terminal_id } if terminal_id == terminal.terminal_id
+        ));
+        assert!(
+            manager.get_terminal(terminal.terminal_id).await.is_err(),
+            "explicit Close must remove the session from the manager"
+        );
+        assert_eq!(
+            session.info().status,
+            rterm_protocol::TerminalStatus::Closed
+        );
+        assert!(
+            session
+                .child
+                .lock()
+                .expect("lock child")
+                .try_wait()
+                .expect("inspect child")
+                .is_some(),
+            "explicit Close must reap the PTY child before acknowledging"
+        );
+
+        drop(socket);
+        server.abort();
+        let _ = server.await;
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_owned_shell_cleanup_retains_id_for_drop_fallback() {
+        let manager = TerminalManager::new(
+            "cleanup-cancel-test".into(),
+            std::env::consts::OS.into(),
+            std::env::consts::ARCH.into(),
+            1024 * 1024,
+            4,
+        );
+        let terminal = manager
+            .create_terminal("cancelled-cleanup-shell".into(), None, None, 80, 24)
+            .await
+            .expect("create connection-owned cleanup test PTY");
+        let session = manager
+            .get_terminal(terminal.terminal_id)
+            .await
+            .expect("retain PTY session");
+        let ids = Arc::new(StdMutex::new(HashSet::from([terminal.terminal_id])));
+        let cleanup = ConnectionOwnedTerminalCleanup {
+            manager: manager.clone(),
+            terminal_ids: Arc::clone(&ids),
+        };
+
+        // Hold the child lock on a dedicated blocking thread so the async
+        // cleanup is suspended in its termination worker without holding a
+        // synchronous MutexGuard across an await in this test task.
+        let (lock_acquired_tx, lock_acquired_rx) = tokio::sync::oneshot::channel();
+        let (release_lock_tx, release_lock_rx) = std::sync::mpsc::channel();
+        let lock_session = Arc::clone(&session);
+        let child_lock_thread = std::thread::Builder::new()
+            .name("rterm-test-child-lock".into())
+            .spawn(move || {
+                let _child_lock = lock_session.child.lock().expect("hold PTY child lock");
+                let _ = lock_acquired_tx.send(());
+                let _ = release_lock_rx.recv();
+            })
+            .expect("start PTY child-lock thread");
+        lock_acquired_rx
+            .await
+            .expect("child lock acquired before cleanup starts");
+
+        let cleanup_task = tokio::spawn(async move {
+            let mut cleanup = cleanup;
+            cleanup.close_all().await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        cleanup_task.abort();
+        let _ = cleanup_task.await;
+        // Dropping the cancelled cleanup guard transfers its IDs to the
+        // fallback task. Releasing the lock lets that retry finish.
+        release_lock_tx.send(()).expect("release PTY child lock");
+        child_lock_thread
+            .join()
+            .expect("join PTY child-lock thread");
+        assert!(
+            ids.lock().expect("inspect owned terminal set").is_empty(),
+            "Drop fallback must take ownership of the pending TerminalId"
+        );
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if manager.get_terminal(terminal.terminal_id).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Drop fallback must finish the cancelled PTY cleanup");
+        assert_eq!(
+            session.info().status,
+            rterm_protocol::TerminalStatus::Closed
+        );
+        assert!(
+            session
+                .child
+                .lock()
+                .expect("inspect child")
+                .try_wait()
+                .expect("reap child")
+                .is_some(),
+            "cancelled cleanup fallback must reap the child"
+        );
+        assert!(
+            ids.lock().expect("inspect remaining IDs").is_empty(),
+            "successfully cleaned PTY ID must be removed"
+        );
+        manager.shutdown().await;
     }
 }

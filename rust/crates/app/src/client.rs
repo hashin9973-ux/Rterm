@@ -1,22 +1,24 @@
-﻿use crate::registry::{Registry, RuntimeProfile};
+use crate::registry::{Registry, RuntimeProfile};
 use crate::ssh::SshTunnel;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use crossterm::{
     event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
-    terminal::{disable_raw_mode, enable_raw_mode},
+    terminal::{self, disable_raw_mode, enable_raw_mode},
 };
 use futures_util::{SinkExt, StreamExt};
 use http::{HeaderMap, HeaderValue, header::AUTHORIZATION};
-use rterm_protocol::{
-    AgentEvent, AgentRequest, OutputFrame, RuntimeInfo, TerminalInfo, TerminalStatus,
-};
+use rterm_protocol::{AgentEvent, AgentRequest, OutputFrame, RuntimeInfo, TerminalStatus};
 use rterm_runtime::{MAX_FILE_BYTES, MAX_FILE_CHUNK_BYTES};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, IsTerminal, Read, Write},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -588,232 +590,102 @@ fn replace_local_file(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-pub async fn list_terminals(
-    registry: &Registry,
-    runtime_name: Option<&str>,
-) -> Result<Vec<(String, TerminalInfo)>> {
-    let profiles = match runtime_name {
-        Some(name) => vec![registry.runtime_by_name(name)?],
-        None => registry.list_runtimes()?,
-    };
-    let mut all = Vec::new();
-    for profile in profiles {
-        let result = async {
-            let (mut socket, runtime, _ssh_tunnel) = connect_profile(registry, &profile).await?;
-            send_request(&mut socket, &AgentRequest::ListTerminals).await?;
-            match next_event(&mut socket).await? {
-                AgentEvent::TerminalList { terminals } => {
-                    for terminal in &terminals {
-                        registry.save_terminal(&profile, terminal)?;
-                    }
-                    Ok::<_, anyhow::Error>((runtime, terminals))
-                }
-                AgentEvent::Error { code, message, .. } => bail!("agent error ({code}): {message}"),
-                other => bail!("unexpected list response: {other:?}"),
-            }
-        }
-        .await;
+pub async fn open_remote_shell(registry: &Registry, runtime_name: &str) -> Result<()> {
+    require_interactive_shell_streams(io::stdin().is_terminal(), io::stdout().is_terminal())?;
 
-        match result {
-            Ok((runtime, terminals)) => {
-                for terminal in terminals {
-                    all.push((profile.name.clone(), terminal));
-                }
-                // Keep terminals from earlier agent boots visible as Lost while this
-                // profile is connected to a different RuntimeInstanceId.
-                for record in registry.list_terminal_records(Some(profile.profile_id))? {
-                    if record.runtime_instance_id != runtime.runtime_instance_id
-                        && record.status == "lost"
-                    {
-                        all.push((
-                            profile.name.clone(),
-                            TerminalInfo {
-                                terminal_id: record.terminal_id,
-                                runtime_instance_id: record.runtime_instance_id,
-                                name: record.name,
-                                shell: record.shell,
-                                cwd: record.cwd,
-                                status: TerminalStatus::Lost,
-                                created_at_unix_ms: 0,
-                                last_output_seq: record.last_output_seq,
-                            },
-                        ));
-                    }
-                }
-            }
-            Err(error) => {
-                eprintln!("{}: offline/unavailable ({error})", profile.name);
-                // Preserve last-known local terminal metadata while the transport is unavailable.
-                // These rows are marked detached, not running, because liveness is unverified.
-                for record in registry.list_terminal_records(Some(profile.profile_id))? {
-                    if record.runtime_profile_id != profile.profile_id {
-                        continue;
-                    }
-                    let status = match record.status.as_str() {
-                        "exited" => TerminalStatus::Exited,
-                        "failed" => TerminalStatus::Failed,
-                        "closed" => TerminalStatus::Closed,
-                        "lost" => TerminalStatus::Lost,
-                        _ => TerminalStatus::Detached,
-                    };
-                    all.push((
-                        profile.name.clone(),
-                        TerminalInfo {
-                            terminal_id: record.terminal_id,
-                            runtime_instance_id: record.runtime_instance_id,
-                            name: record.name,
-                            shell: record.shell,
-                            cwd: record.cwd,
-                            status,
-                            created_at_unix_ms: 0,
-                            last_output_seq: record.last_output_seq,
-                        },
-                    ));
-                }
-                if runtime_name.is_some() && all.is_empty() {
-                    return Err(error);
-                }
-            }
+    match client_terminal_process() {
+        Some((pid, process_name)) => {
+            eprintln!("Local console shell PID: {pid} ({process_name})")
+        }
+        None => {
+            eprintln!(
+                "Local console shell PID: unavailable (no attached interactive shell process could be verified)"
+            )
         }
     }
-    Ok(all)
-}
 
-pub async fn create_terminal(
-    registry: &Registry,
-    runtime_name: &str,
-    name: &str,
-    shell: Option<String>,
-    cwd: Option<String>,
-    cols: u16,
-    rows: u16,
-) -> Result<TerminalInfo> {
-    // Enforce app-wide uniqueness before asking a remote agent to create a PTY.
-    // Otherwise a local name collision discovered after creation would orphan that PTY.
-    registry.ensure_terminal_name_available(name)?;
     let profile = registry.runtime_by_name(runtime_name)?;
-    let (mut socket, runtime, _ssh_tunnel) = connect_profile(registry, &profile).await?;
+    let (mut socket, runtime, ssh_tunnel) = connect_profile(registry, &profile).await?;
+    if !runtime
+        .capabilities
+        .iter()
+        .any(|capability| capability == "connection_owned_shells")
+    {
+        bail!(
+            "runtime agent {} does not support connection-owned shells; restart its runtime notebook with the v0.4.0 agent",
+            profile.name
+        );
+    }
+
+    let (cols, rows) = terminal::size().unwrap_or((120, 32));
     let request_id = Uuid::now_v7();
+    let name = format!("rterm-{}", Uuid::now_v7().simple());
     send_request(
         &mut socket,
         &AgentRequest::CreateTerminal {
             request_id,
-            name: name.to_owned(),
-            shell,
-            cwd,
+            name,
+            ephemeral: true,
+            shell: None,
+            cwd: None,
             cols,
             rows,
         },
     )
     .await?;
 
-    match next_event(&mut socket).await? {
-        AgentEvent::TerminalCreated { terminal } => {
-            if terminal.runtime_instance_id != runtime.runtime_instance_id {
-                bail!("agent returned a terminal for an unexpected runtime instance");
-            }
-            registry.save_terminal(&profile, &terminal)?;
-            Ok(terminal)
-        }
+    let terminal = match next_event(&mut socket).await? {
+        AgentEvent::TerminalCreated { terminal } => terminal,
         AgentEvent::Error { code, message, .. } => {
-            bail!("terminal creation failed ({code}): {message}")
+            bail!("remote shell creation failed ({code}): {message}")
         }
-        other => bail!("unexpected terminal creation response: {other:?}"),
-    }
+        other => bail!("unexpected remote shell creation response: {other:?}"),
+    };
+    ensure_same_runtime(runtime.runtime_instance_id, terminal.runtime_instance_id)?;
+
+    attach_connected_terminal(
+        registry,
+        profile.clone(),
+        socket,
+        ssh_tunnel,
+        terminal.terminal_id,
+        0,
+        &format!("{} remote shell", profile.name),
+    )
+    .await
 }
 
-pub async fn close_terminal(registry: &Registry, terminal_id: Uuid) -> Result<()> {
-    let (profile, record) = registry.find_terminal(terminal_id)?;
-    let (mut socket, runtime, _ssh_tunnel) = connect_profile(registry, &profile).await?;
-    ensure_same_runtime(record.runtime_instance_id, runtime.runtime_instance_id)?;
-    send_request(&mut socket, &AgentRequest::Close { terminal_id }).await?;
-    match next_event(&mut socket).await? {
-        AgentEvent::Closed {
-            terminal_id: closed,
-        } if closed == terminal_id => {
-            registry.update_terminal_status(terminal_id, "closed")?;
-            Ok(())
-        }
-        AgentEvent::Error { code, message, .. } => {
-            bail!("terminal close failed ({code}): {message}")
-        }
-        other => bail!("unexpected terminal close response: {other:?}"),
+fn require_interactive_shell_streams(
+    stdin_is_terminal: bool,
+    stdout_is_terminal: bool,
+) -> Result<()> {
+    if !stdin_is_terminal {
+        bail!(
+            "remote shell requires interactive stdin attached to a terminal (pipes and redirection are not supported)"
+        );
     }
+    if !stdout_is_terminal {
+        bail!(
+            "remote shell requires interactive stdout attached to a terminal (pipes and redirection are not supported)"
+        );
+    }
+    Ok(())
 }
 
-pub async fn read_output(
+async fn attach_connected_terminal(
     registry: &Registry,
+    profile: RuntimeProfile,
+    mut socket: AgentSocket,
+    _ssh_tunnel: Option<SshTunnel>,
     terminal_id: Uuid,
     after_seq: u64,
-    max_frames: usize,
-) -> Result<(Vec<OutputFrame>, u64, u64, bool)> {
-    let (profile, record) = registry.find_terminal(terminal_id)?;
-    let (mut socket, runtime, _ssh_tunnel) = connect_profile(registry, &profile).await?;
-    ensure_same_runtime(record.runtime_instance_id, runtime.runtime_instance_id)?;
-    send_request(
-        &mut socket,
-        &AgentRequest::ReadOutput {
-            terminal_id,
-            after_seq,
-            max_frames,
-        },
-    )
-    .await?;
-    match next_event(&mut socket).await? {
-        AgentEvent::OutputSnapshot {
-            frames,
-            next_seq,
-            oldest_seq,
-            gap,
-            ..
-        } => Ok((frames, next_seq, oldest_seq, gap)),
-        AgentEvent::Error { code, message, .. } => {
-            bail!("terminal read failed ({code}): {message}")
-        }
-        other => bail!("unexpected terminal read response: {other:?}"),
-    }
-}
-
-pub async fn write_terminal(registry: &Registry, terminal_id: Uuid, bytes: &[u8]) -> Result<usize> {
-    let (profile, record) = registry.find_terminal(terminal_id)?;
-    let (mut socket, runtime, _ssh_tunnel) = connect_profile(registry, &profile).await?;
-    ensure_same_runtime(record.runtime_instance_id, runtime.runtime_instance_id)?;
-    let request_id = Uuid::now_v7();
-    send_request(
-        &mut socket,
-        &AgentRequest::Input {
-            terminal_id,
-            request_id,
-            data_b64: B64.encode(bytes),
-        },
-    )
-    .await?;
-
-    match next_event(&mut socket).await {
-        Ok(AgentEvent::InputAck {
-            request_id: ack_id,
-            accepted_bytes,
-            ..
-        }) if ack_id == request_id => Ok(accepted_bytes),
-        Ok(AgentEvent::Error { code, message, .. }) => {
-            bail!("terminal write failed ({code}): {message}")
-        }
-        Ok(other) => bail!("unexpected terminal write response: {other:?}"),
-        Err(error) => bail!(
-            "input_uncertain: the agent may have accepted this write but the acknowledgment was not received; do not automatically resend it ({error})"
-        ),
-    }
-}
-
-pub async fn attach_terminal(registry: &Registry, terminal_id: Uuid) -> Result<()> {
-    let (profile, record) = registry.find_terminal(terminal_id)?;
-    let (mut socket, runtime, _ssh_tunnel) = connect_profile(registry, &profile).await?;
-    ensure_same_runtime(record.runtime_instance_id, runtime.runtime_instance_id)?;
+    terminal_label: &str,
+) -> Result<()> {
     send_request(
         &mut socket,
         &AgentRequest::Attach {
             terminal_id,
-            after_seq: record.last_output_seq,
+            after_seq,
         },
     )
     .await?;
@@ -827,20 +699,24 @@ pub async fn attach_terminal(registry: &Registry, terminal_id: Uuid) -> Result<(
     enable_raw_mode().context("could not enable raw terminal mode")?;
     let _raw = RawModeGuard;
 
-    println!();
-    eprintln!(
-        "Attached to {} ({terminal_id}). Press Ctrl+] to detach.",
-        record.name
-    );
-
+    eprintln!("Opening {terminal_label} in this terminal. Press Ctrl+] to close it.");
     let (mut writer, mut reader) = socket.split();
     let (key_tx, mut key_rx) = mpsc::channel::<Option<Vec<u8>>>(32);
     let (resize_tx, mut resize_rx) = mpsc::channel::<(u16, u16)>(8);
+    let stop_keyboard = Arc::new(AtomicBool::new(false));
+    struct KeyboardReaderStop(Arc<AtomicBool>);
+    impl Drop for KeyboardReaderStop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let _keyboard_reader_stop = KeyboardReaderStop(Arc::clone(&stop_keyboard));
+    let keyboard_stop_signal = Arc::clone(&stop_keyboard);
 
-    thread::Builder::new()
+    let keyboard_reader = thread::Builder::new()
         .name("rterm-keyboard".into())
         .spawn(move || {
-            loop {
+            while !keyboard_stop_signal.load(Ordering::Acquire) {
                 match event::poll(Duration::from_millis(100)) {
                     Ok(true) => match event::read() {
                         Ok(Event::Key(key)) => {
@@ -867,18 +743,22 @@ pub async fn attach_terminal(registry: &Registry, terminal_id: Uuid) -> Result<(
         })
         .context("could not start keyboard reader")?;
 
-    let mut last_cursor = record.last_output_seq;
-    let mut lease_heartbeat = tokio::time::interval(Duration::from_secs(60 * 60));
-    loop {
+    let session_result: Result<()> = async {
+        let mut lease_heartbeat = tokio::time::interval(Duration::from_secs(60 * 60));
+        let mut status_poll = tokio::time::interval(Duration::from_millis(750));
+        loop {
         tokio::select! {
             _ = lease_heartbeat.tick() => {
                 registry.renew_runtime_lease(profile.profile_id)?;
+            }
+            _ = status_poll.tick() => {
+                send_ws_request(&mut writer, &AgentRequest::Status { terminal_id }).await?;
             }
             message = reader.next() => {
                 let message = match message {
                     Some(Ok(message)) => message,
                     Some(Err(error)) => return Err(error.into()),
-                    None => bail!("agent disconnected while terminal was attached"),
+                    None => bail!("agent disconnected while remote shell was open"),
                 };
                 match message {
                     Message::Text(text) => {
@@ -886,8 +766,6 @@ pub async fn attach_terminal(registry: &Registry, terminal_id: Uuid) -> Result<(
                         match event {
                             AgentEvent::Output { terminal_id: output_id, frame } if output_id == terminal_id => {
                                 display_frame(&frame)?;
-                                last_cursor = last_cursor.max(frame.sequence);
-                                registry.update_terminal_cursor(terminal_id, last_cursor)?;
                             }
                             AgentEvent::OutputGap { requested_after_seq, oldest_available_seq, .. } => {
                                 let mut stderr = io::stderr().lock();
@@ -895,7 +773,10 @@ pub async fn attach_terminal(registry: &Registry, terminal_id: Uuid) -> Result<(
                                 stderr.flush()?;
                             }
                             AgentEvent::TerminalStatus { terminal } => {
-                                registry.update_terminal_status(terminal_id, &format!("{:?}", terminal.status).to_lowercase())?;
+                                if matches!(terminal.status, TerminalStatus::Exited | TerminalStatus::Closed | TerminalStatus::Failed | TerminalStatus::Lost) {
+                                    send_ws_request(&mut writer, &AgentRequest::Close { terminal_id }).await?;
+                                    break;
+                                }
                             }
                             AgentEvent::Error { code, message, .. } => {
                                 return Err(anyhow!("agent error ({code}): {message}"));
@@ -903,7 +784,7 @@ pub async fn attach_terminal(registry: &Registry, terminal_id: Uuid) -> Result<(
                             _ => {}
                         }
                     }
-                    Message::Close(_) => bail!("agent closed the terminal connection"),
+                    Message::Close(_) => bail!("agent closed the remote shell connection"),
                     Message::Ping(payload) => {
                         writer.send(Message::Pong(payload)).await?;
                     }
@@ -921,7 +802,7 @@ pub async fn attach_terminal(registry: &Registry, terminal_id: Uuid) -> Result<(
                         send_ws_request(&mut writer, &request).await?;
                     }
                     Some(None) | None => {
-                        send_ws_request(&mut writer, &AgentRequest::Detach { terminal_id }).await?;
+                        send_ws_request(&mut writer, &AgentRequest::Close { terminal_id }).await?;
                         break;
                     }
                 }
@@ -932,10 +813,171 @@ pub async fn attach_terminal(registry: &Registry, terminal_id: Uuid) -> Result<(
                 }
             }
         }
+        }
+        Ok(())
+    }
+    .await;
+
+    // Stop the blocking console-reader thread on every path. Drop the receivers
+    // before joining so a thread blocked on a full channel can always unwind.
+    stop_keyboard.store(true, Ordering::Release);
+    drop(key_rx);
+    drop(resize_rx);
+    keyboard_reader
+        .join()
+        .map_err(|_| anyhow!("keyboard reader thread panicked"))?;
+
+    session_result?;
+
+    eprintln!("\r\nRemote shell closed.");
+    Ok(())
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProcessSnapshot {
+    process_id: u32,
+    parent_process_id: u32,
+    executable: String,
+}
+
+#[cfg(windows)]
+fn is_interactive_shell(executable: &str) -> bool {
+    let name = executable.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "powershell.exe" | "pwsh.exe" | "cmd.exe" | "bash.exe" | "sh.exe"
+    )
+}
+
+#[cfg(windows)]
+fn resolve_client_console_shell(
+    current_pid: u32,
+    console_process_ids: &[u32],
+    processes: &[ProcessSnapshot],
+) -> Option<(u32, String)> {
+    // A PID is meaningful here only if Windows confirms it is attached to
+    // the exact console inherited by this Rterm process.
+    if !console_process_ids.contains(&current_pid) {
+        return None;
     }
 
-    eprintln!("\r\nDetached. Remote PTY remains open while its agent/runtime is alive.");
-    Ok(())
+    let mut current = current_pid;
+    let mut visited = vec![current_pid];
+    for _ in 0..32 {
+        let process = processes.iter().find(|item| item.process_id == current)?;
+        let parent_pid = process.parent_process_id;
+        if parent_pid == 0 || visited.contains(&parent_pid) {
+            return None;
+        }
+        visited.push(parent_pid);
+
+        let parent = processes
+            .iter()
+            .find(|item| item.process_id == parent_pid)?;
+        if console_process_ids.contains(&parent_pid) && is_interactive_shell(&parent.executable) {
+            return Some((parent.process_id, parent.executable.clone()));
+        }
+        current = parent_pid;
+    }
+    None
+}
+
+#[cfg(windows)]
+fn client_terminal_process() -> Option<(u32, String)> {
+    use std::{
+        ffi::c_void,
+        mem::{size_of, zeroed},
+    };
+
+    type Handle = *mut c_void;
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        size: u32,
+        usage: u32,
+        process_id: u32,
+        default_heap_id: usize,
+        module_id: u32,
+        threads: u32,
+        parent_process_id: u32,
+        base_priority: i32,
+        flags: u32,
+        exe_file: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleProcessList(process_list: *mut u32, process_count: u32) -> u32;
+        fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> Handle;
+        fn Process32FirstW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    // GetConsoleProcessList is authoritative for console membership. Retry
+    // if another process attaches between the count and fill calls.
+    // The API requires a non-null buffer and a positive element count.
+    // A larger required count is returned when the current buffer is too small.
+    let mut capacity = 16_usize;
+    let console_process_ids = (0..3).find_map(|_| {
+        let mut ids = vec![0_u32; capacity];
+        let actual = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) };
+        if actual == 0 {
+            return None;
+        }
+        if actual as usize > ids.len() {
+            capacity = actual as usize;
+            return None;
+        }
+        ids.truncate(actual as usize);
+        Some(ids)
+    })?;
+    let current_pid = std::process::id();
+    if !console_process_ids.contains(&current_pid) {
+        return None;
+    }
+
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return None;
+    }
+
+    let mut processes = Vec::new();
+    let mut entry: ProcessEntry32W = unsafe { zeroed() };
+    entry.size = size_of::<ProcessEntry32W>() as u32;
+    let mut has_entry = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
+    while has_entry {
+        let end = entry
+            .exe_file
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(entry.exe_file.len());
+        processes.push(ProcessSnapshot {
+            process_id: entry.process_id,
+            parent_process_id: entry.parent_process_id,
+            executable: String::from_utf16_lossy(&entry.exe_file[..end]),
+        });
+        has_entry = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
+    }
+    unsafe { CloseHandle(snapshot) };
+    resolve_client_console_shell(current_pid, &console_process_ids, &processes)
+}
+
+#[cfg(unix)]
+fn client_terminal_process() -> Option<(u32, String)> {
+    unsafe extern "C" {
+        fn getppid() -> i32;
+    }
+    let parent_pid = unsafe { getppid() };
+    (parent_pid > 0).then(|| (parent_pid as u32, "parent process".to_owned()))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn client_terminal_process() -> Option<(u32, String)> {
+    None
 }
 
 async fn send_ws_request<S>(
@@ -1104,5 +1146,123 @@ mod connection_auth_tests {
             headers.get(AUTHORIZATION).unwrap(),
             "Bearer test-token-0123456789abcdef"
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_console_process_tests {
+    use super::{ProcessSnapshot, resolve_client_console_shell};
+
+    fn process(process_id: u32, parent_process_id: u32, executable: &str) -> ProcessSnapshot {
+        ProcessSnapshot {
+            process_id,
+            parent_process_id,
+            executable: executable.to_owned(),
+        }
+    }
+
+    #[test]
+    fn selects_the_nearest_ancestor_confirmed_on_the_current_console() {
+        let processes = [
+            process(4000, 3000, "rterm.exe"),
+            process(3000, 2000, "cmd.exe"),
+            process(2000, 1000, "pwsh.exe"),
+            process(1000, 500, "WindowsTerminal.exe"),
+        ];
+        assert_eq!(
+            resolve_client_console_shell(4000, &[4000, 3000, 2000, 1500], &processes),
+            Some((3000, "cmd.exe".to_owned()))
+        );
+    }
+
+    #[test]
+    fn skips_a_wrapper_that_is_not_attached_to_the_current_console() {
+        let processes = [
+            process(4000, 3000, "rterm.exe"),
+            process(3000, 2000, "rterm-wrapper.exe"),
+            process(2000, 1000, "powershell.exe"),
+            process(1000, 500, "WindowsTerminal.exe"),
+        ];
+        assert_eq!(
+            resolve_client_console_shell(4000, &[4000, 2000], &processes),
+            Some((2000, "powershell.exe".to_owned()))
+        );
+    }
+
+    #[test]
+    fn refuses_to_guess_when_no_shell_ancestor_is_in_the_current_console() {
+        let processes = [
+            process(4000, 3000, "rterm.exe"),
+            process(3000, 2000, "explorer.exe"),
+            process(2000, 1000, "WindowsTerminal.exe"),
+        ];
+        assert_eq!(
+            resolve_client_console_shell(4000, &[4000], &processes),
+            None
+        );
+    }
+
+    #[test]
+    fn refuses_resolution_when_rterm_itself_is_not_on_a_console() {
+        let processes = [
+            process(4000, 3000, "rterm.exe"),
+            process(3000, 2000, "pwsh.exe"),
+        ];
+        assert_eq!(
+            resolve_client_console_shell(4000, &[3000], &processes),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod keyboard_detach_tests {
+    use super::is_detach_key;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn ctrl_right_bracket_closes_the_remote_shell() {
+        assert!(is_detach_key(KeyEvent::new(
+            KeyCode::Char(']'),
+            KeyModifiers::CONTROL,
+        )));
+    }
+
+    #[test]
+    fn plain_right_bracket_does_not_close_the_remote_shell() {
+        assert!(!is_detach_key(KeyEvent::new(
+            KeyCode::Char(']'),
+            KeyModifiers::NONE,
+        )));
+    }
+
+    #[test]
+    fn other_control_keys_do_not_close_the_remote_shell() {
+        assert!(!is_detach_key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        )));
+    }
+}
+
+#[cfg(test)]
+mod remote_shell_tty_precondition_tests {
+    use super::require_interactive_shell_streams;
+
+    #[test]
+    fn accepts_interactive_stdin_and_stdout() {
+        assert!(require_interactive_shell_streams(true, true).is_ok());
+    }
+
+    #[test]
+    fn rejects_redirected_stdin_before_starting_remote_shell() {
+        let error = require_interactive_shell_streams(false, true).unwrap_err();
+        assert!(error.to_string().contains("interactive stdin"));
+    }
+
+    #[test]
+    fn rejects_redirected_stdout_before_starting_remote_shell() {
+        let error = require_interactive_shell_streams(true, false).unwrap_err();
+        assert!(error.to_string().contains("interactive stdout"));
     }
 }

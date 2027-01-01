@@ -95,17 +95,12 @@ The Linux Runtime notebook can run in a Linux x86-64 Jupyter environment. It sta
     rterm runtime default [NAME]
     rterm runtime remove NAME
 
-    rterm terminal new --runtime PROFILE --name UNIQUE_NAME [--shell /bin/bash] [--cwd /home/user]
-    rterm terminal list [--runtime PROFILE] [--json]
-    rterm terminal open UNIQUE_NAME
-    rterm terminal attach --id TERMINAL_UUID
-    rterm terminal read --id TERMINAL_UUID --after-seq 0
-    rterm terminal write --id TERMINAL_UUID   # reads bytes from stdin
-    rterm terminal close --id TERMINAL_UUID
+    rterm terminal [--runtime PROFILE]
 
-Use rterm runtime add and rterm terminal new without all required options in an interactive terminal to receive guided prompts. Non-interactive shells and CI never prompt. For automation use explicit arguments and --token-stdin for a one-line Bearer token. Routine runtime removal, PTY close and atomic file replacement do not prompt.
+The terminal command opens the selected runtime's default shell in the current PowerShell or Windows Terminal console. The client prints the PID and executable name of the local console-owning process first, creates the remote PTY and attaches over the same WebSocket. The remote agent chooses its default shell and working directory. No terminal name is entered or stored. Each shell is owned by its client connection and is closed on shell exit, Ctrl+] or client disconnect.
 
-Terminal names are for discovery. TerminalId is the canonical machine identity. The terminal open NAME command resolves a unique local name to an immutable TerminalId before attaching. Use --json for stable machine-readable inventory.
+The interactive home menu exposes Open a remote shell, Runtimes, Files and transfers, Diagnostics, Settings and Help. A configured default runtime (or the only saved profile) is selected automatically. When multiple runtimes exist without a default, the user is asked to choose one.
+
 
 ## File transfer
 
@@ -140,7 +135,7 @@ External clients must check the agent response and input acknowledgment. If a wr
 
 ## Reliability boundaries
 
-- Client/WebSocket disconnection detaches the viewer. The agent and PTY remain alive while the agent/runtime itself remains alive.
+- Shells created by Rterm's direct terminal command are connection-owned; normal WebSocket disconnect closes and reaps those PTY children. The local named-terminal catalogue UI is removed. Historical SQLite TerminalId/runtime-instance metadata is not deleted, and agent protocol operations for persistent/detached PTYs remain available to external clients.
 - A baseline agent restart may lose PTYs. The application marks sessions lost; it does not fabricate a new shell under an old ID.
 - Stopping the Linux notebook supervisor terminates the agent and its owned PTYs.
 - Output is bounded in memory. A reader whose cursor predates the oldest retained frame receives OutputGap.

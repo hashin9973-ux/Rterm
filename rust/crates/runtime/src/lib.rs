@@ -9,9 +9,8 @@ use std::{
     collections::{HashMap, VecDeque},
     io::{Read, Write},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     thread,
-    time::Duration,
 };
 use tokio::sync::{Mutex as AsyncMutex, RwLock, broadcast};
 use uuid::Uuid;
@@ -43,9 +42,10 @@ struct ManagerInner {
 
 pub struct TerminalSession {
     info: Mutex<TerminalInfo>,
-    master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    writer: Mutex<Option<Box<dyn Write + Send>>>,
     child: Mutex<Box<dyn portable_pty::Child + Send>>,
+    reader_thread: Mutex<Option<thread::JoinHandle<()>>>,
     output: Mutex<OutputBuffer>,
     output_tx: broadcast::Sender<OutputFrame>,
     input_dedup: Mutex<InputDedup>,
@@ -227,6 +227,7 @@ impl TerminalManager {
                         "input_ack".to_owned(),
                         "resize".to_owned(),
                         "file_transfer".to_owned(),
+                        "connection_owned_shells".to_owned(),
                     ],
                 },
                 sessions: RwLock::new(HashMap::new()),
@@ -343,15 +344,25 @@ impl TerminalManager {
 
     pub async fn close_terminal(&self, terminal_id: Uuid) -> Result<()> {
         let session = self.get_terminal(terminal_id).await?;
-        session.close()?;
+        let close_session = Arc::clone(&session);
+        let close_result = tokio::task::spawn_blocking(move || close_session.close())
+            .await
+            .map_err(|error| anyhow!("PTY termination worker failed: {error}"))?;
+        // Remove the terminal even if termination reported an error. The last
+        // session reference then drops the child handle and retries best-effort cleanup.
         self.inner.sessions.write().await.remove(&terminal_id);
-        Ok(())
+        close_result
     }
 
     pub async fn shutdown(&self) -> usize {
         let sessions: Vec<_> = self.inner.sessions.read().await.values().cloned().collect();
-        for session in &sessions {
-            let _ = session.close();
+        let close_tasks = sessions
+            .iter()
+            .cloned()
+            .map(|session| tokio::task::spawn_blocking(move || session.close()))
+            .collect::<Vec<_>>();
+        for task in close_tasks {
+            let _ = task.await;
         }
         self.inner.sessions.write().await.clear();
         sessions.len()
@@ -392,10 +403,9 @@ impl TerminalSession {
         if count == 0 {
             return;
         }
-        // ConPTY emits DSR (CSI 6 n) when the host must report the current cursor.
-        // The agent supplies a conservative initial cursor position while detached;
-        // a full terminal emulator can replace this later for exact cursor tracking.
-        if let Ok(mut writer) = self.writer.lock() {
+        if let Ok(mut writer) = self.writer.lock()
+            && let Some(writer) = writer.as_mut()
+        {
             for _ in 0..count {
                 if writer.write_all(b"\x1b[1;1R").is_err() {
                     break;
@@ -425,8 +435,8 @@ impl TerminalSession {
         if let Some(accepted) = dedup.find(request_id, digest)? {
             return Ok((accepted, true));
         }
-
         let mut writer = self.writer.lock().expect("PTY writer lock poisoned");
+        let writer = writer.as_mut().context("PTY writer is already closed")?;
         writer.write_all(bytes).context("PTY input write failed")?;
         writer.flush().context("PTY input flush failed")?;
         dedup.remember(request_id, digest, bytes.len());
@@ -434,9 +444,10 @@ impl TerminalSession {
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
-        self.master
-            .lock()
-            .expect("PTY master lock poisoned")
+        let mut master = self.master.lock().expect("PTY master lock poisoned");
+        master
+            .as_mut()
+            .context("PTY master is already closed")?
             .resize(PtySize {
                 rows: rows.clamp(1, 500),
                 cols: cols.clamp(1, 500),
@@ -446,13 +457,93 @@ impl TerminalSession {
             .context("PTY resize failed")
     }
 
-    pub fn close(&self) -> Result<()> {
-        let result = self.child.lock().expect("PTY child lock poisoned").kill();
-        {
-            let mut info = self.info.lock().expect("terminal info lock poisoned");
-            info.status = TerminalStatus::Closed;
+    fn release_pty_handles_and_join_reader(&self) -> Result<()> {
+        self.writer.lock().expect("PTY writer lock poisoned").take();
+        self.master.lock().expect("PTY master lock poisoned").take();
+        let reader = self
+            .reader_thread
+            .lock()
+            .expect("PTY reader-thread lock poisoned")
+            .take();
+        if let Some(reader) = reader {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !reader.is_finished() && std::time::Instant::now() < deadline {
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if !reader.is_finished() {
+                drop(reader);
+                bail!("PTY output reader did not stop after its handles were closed");
+            }
+            reader
+                .join()
+                .map_err(|_| anyhow!("PTY output reader thread panicked"))?;
         }
-        result.context("could not terminate terminal process")
+        Ok(())
+    }
+
+    pub fn refresh_status(&self) -> Result<TerminalInfo> {
+        let child_status = self
+            .child
+            .lock()
+            .expect("PTY child lock poisoned")
+            .try_wait();
+        match child_status {
+            Ok(Some(_)) => {
+                let mut info = self.info.lock().expect("terminal info lock poisoned");
+                if info.status == TerminalStatus::Running {
+                    info.status = TerminalStatus::Exited;
+                }
+                drop(info);
+                self.release_pty_handles_and_join_reader()?;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let mut info = self.info.lock().expect("terminal info lock poisoned");
+                if info.status == TerminalStatus::Running {
+                    info.status = TerminalStatus::Failed;
+                }
+                drop(info);
+                self.release_pty_handles_and_join_reader()?;
+                return Err(anyhow!(error).context("could not inspect terminal process status"));
+            }
+        }
+        Ok(self.info())
+    }
+
+    pub fn close(&self) -> Result<()> {
+        let process_result = {
+            let mut child = self.child.lock().expect("PTY child lock poisoned");
+            match child.try_wait() {
+                Ok(Some(_)) => Ok(()),
+                Ok(None) => {
+                    let kill_error = child.kill().err().map(anyhow::Error::from);
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(_)) => break Ok(()),
+                            Ok(None) if std::time::Instant::now() >= deadline => {
+                                break Err(kill_error.unwrap_or_else(|| {
+                                    anyhow!("terminal process did not exit within five seconds")
+                                }));
+                            }
+                            Ok(None) => thread::sleep(std::time::Duration::from_millis(10)),
+                            Err(error) => {
+                                break Err(
+                                    anyhow!(error).context("could not reap terminal process")
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(error) => Err(anyhow!(error).context("could not inspect terminal process")),
+            }
+        };
+        self.info
+            .lock()
+            .expect("terminal info lock poisoned")
+            .status = TerminalStatus::Closed;
+        let io_result = self.release_pty_handles_and_join_reader();
+        process_result.and(io_result)
     }
 }
 
@@ -509,16 +600,17 @@ fn spawn_terminal(
             created_at_unix_ms: unix_time_ms(),
             last_output_seq: 0,
         }),
-        master: Mutex::new(pair.master),
-        writer: Mutex::new(writer),
+        master: Mutex::new(Some(pair.master)),
+        writer: Mutex::new(Some(writer)),
         child: Mutex::new(child),
+        reader_thread: Mutex::new(None),
         output: Mutex::new(OutputBuffer::new(max_output_bytes)),
         output_tx,
         input_dedup: Mutex::new(InputDedup::new()),
     });
 
-    let output_session = Arc::clone(&session);
-    thread::Builder::new()
+    let output_session: Weak<TerminalSession> = Arc::downgrade(&session);
+    let output_reader = thread::Builder::new()
         .name(format!("rterm-pty-read-{terminal_id}"))
         .spawn(move || {
             let mut buffer = vec![0_u8; 8192];
@@ -527,62 +619,35 @@ fn spawn_terminal(
                 match reader.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(count) => {
-                        // Keep three trailing bytes so CSI 6 n is detected even if
-                        // ConPTY splits the escape sequence across separate reads.
+                        let Some(session) = output_session.upgrade() else {
+                            break;
+                        };
                         let mut probe = std::mem::take(&mut query_tail);
                         probe.extend_from_slice(&buffer[..count]);
                         let query_count = probe
                             .windows(4)
                             .filter(|window| *window == b"\x1b[6n")
                             .count();
-                        output_session.answer_cursor_position_queries(query_count);
+                        session.answer_cursor_position_queries(query_count);
                         query_tail.extend_from_slice(&probe[probe.len().saturating_sub(3)..]);
-                        output_session.publish_output(&buffer[..count]);
+                        session.publish_output(&buffer[..count]);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
-            let mut info = output_session
-                .info
-                .lock()
-                .expect("terminal info lock poisoned");
-            if info.status == TerminalStatus::Running {
-                info.status = TerminalStatus::Exited;
-            }
-        })
-        .context("could not start PTY output reader")?;
-
-    let monitor_session = Arc::clone(&session);
-    thread::Builder::new()
-        .name(format!("rterm-pty-monitor-{terminal_id}"))
-        .spawn(move || {
-            loop {
-                thread::sleep(Duration::from_millis(250));
-                let status = {
-                    let mut child = monitor_session
-                        .child
-                        .lock()
-                        .expect("PTY child lock poisoned");
-                    child.try_wait()
-                };
-                match status {
-                    Ok(Some(_)) => {
-                        let mut info = monitor_session
-                            .info
-                            .lock()
-                            .expect("terminal info lock poisoned");
-                        if info.status == TerminalStatus::Running {
-                            info.status = TerminalStatus::Exited;
-                        }
-                        break;
-                    }
-                    Ok(None) => {}
-                    Err(_) => break,
+            if let Some(session) = output_session.upgrade() {
+                let mut info = session.info.lock().expect("terminal info lock poisoned");
+                if info.status == TerminalStatus::Running {
+                    info.status = TerminalStatus::Exited;
                 }
             }
         })
-        .context("could not start PTY process monitor")?;
+        .context("could not start PTY output reader")?;
+    *session
+        .reader_thread
+        .lock()
+        .expect("PTY reader-thread lock poisoned") = Some(output_reader);
 
     Ok(session)
 }
@@ -893,6 +958,7 @@ mod viewer_reconnect_tests {
         let create = AgentRequest::CreateTerminal {
             request_id: Uuid::now_v7(),
             name: "reattach-test".into(),
+            ephemeral: false,
             shell: Some(shell),
             cwd: None,
             cols: 100,
@@ -938,7 +1004,7 @@ mod viewer_reconnect_tests {
                 output_ready = true;
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert!(
             output_ready,
@@ -969,11 +1035,12 @@ mod viewer_reconnect_tests {
 
         let mut reattached = false;
         for _ in 0..20 {
-            let message = tokio::time::timeout(Duration::from_secs(2), second_view.next())
-                .await
-                .expect("reattach response timeout")
-                .expect("agent stream closed")
-                .expect("agent frame failed");
+            let message =
+                tokio::time::timeout(std::time::Duration::from_secs(2), second_view.next())
+                    .await
+                    .expect("reattach response timeout")
+                    .expect("agent stream closed")
+                    .expect("agent frame failed");
             if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
                 let event: AgentEvent = serde_json::from_str(&text).unwrap();
                 match event {
